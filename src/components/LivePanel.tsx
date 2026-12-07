@@ -2,7 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element */
 
-import { upload as uploadToVercelBlob } from "@vercel/blob/client";
+import { uploadPresigned as uploadToVercelBlob } from "@vercel/blob/client";
 import QRCode from "qrcode";
 import {
   useCallback,
@@ -390,8 +390,9 @@ export function LivePanel({
           .replace(/[^a-zA-Z0-9._-]/g, "_")
           .slice(0, 120) || "file";
 
+      const blobAccess = storage?.blobAccess ?? "private";
       const blob = await uploadToVercelBlob(`clips/u/${safeName}`, file, {
-        access: "public",
+        access: blobAccess,
         handleUploadUrl: "/api/clips/blob",
         contentType: mimeType,
         multipart: file.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
@@ -406,9 +407,33 @@ export function LivePanel({
           onProgress?.(Math.min(99, Math.round(percentage)));
         },
       });
+
+      const isPrivateBlob =
+        blobAccess === "private" ||
+        blob.url.includes(".private.blob.vercel-storage.com");
+      if (isPrivateBlob) {
+        const signRes = await fetch("/api/clips/blob/sign", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pathname: blob.pathname,
+            roomCode: roomCodeRef.current,
+            forceDownload: kind === "file",
+          }),
+        });
+        const signData = (await signRes.json().catch(() => ({}))) as {
+          url?: string;
+          error?: string;
+        };
+        if (!signRes.ok || !signData.url) {
+          throw new Error(signData.error || "Could not sign Blob download URL.");
+        }
+        return signData.url;
+      }
+
       return kind === "file" ? blob.downloadUrl || blob.url : blob.url;
     },
-    []
+    [storage?.blobAccess]
   );
 
   const processRelayMessages = useCallback(
@@ -458,30 +483,84 @@ export function LivePanel({
               } satisfies LiveWireMessage)
             );
           }
+        } else if (plain.kind === "file-status") {
+          const targetId = plain.transferId || msg.id;
+          const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
+            ? "image"
+            : "file";
+          const nextStatus = plain.status || "transferring";
+          setFeed((prev) => {
+            const idx = prev.findIndex((item) => item.id === targetId);
+            if (idx >= 0) {
+              const existing = prev[idx];
+              if (existing.status === "complete") return prev;
+              const updated = [...prev];
+              updated[idx] = {
+                ...existing,
+                status: nextStatus,
+                note: plain.note,
+                progress: nextStatus === "failed" ? 0 : existing.progress ?? 35,
+              };
+              return updated;
+            }
+            return [
+              {
+                id: targetId,
+                kind: itemKind,
+                senderId: msg.senderId,
+                senderName: msg.senderName,
+                isSelf: false,
+                timestamp: msg.timestamp,
+                fileName: plain.fileName || "shared-file",
+                mimeType: plain.mimeType || "application/octet-stream",
+                sizeBytes: plain.sizeBytes || 0,
+                progress: nextStatus === "failed" ? 0 : 35,
+                status: nextStatus,
+                note: plain.note,
+              },
+              ...prev,
+            ];
+          });
         } else if (plain.kind === "image" && (plain.dataUrl || plain.url)) {
-          setFeed((prev) => [
-            {
-              id: msg.id,
-              kind: "image",
-              senderId: msg.senderId,
-              senderName: msg.senderName,
-              isSelf: false,
-              timestamp: msg.timestamp,
-              fileName: plain.fileName || "shared-image.png",
-              mimeType: plain.mimeType || "image/png",
-              sizeBytes: plain.sizeBytes || 0,
-              objectUrl: plain.dataUrl,
-              remoteUrl: plain.url,
-              progress: 100,
-              status: "complete",
-            },
-            ...prev,
-          ]);
+          const targetId = plain.transferId || msg.id;
+          setFeed((prev) => {
+            const idx = prev.findIndex((item) => item.id === targetId);
+            if (idx >= 0) {
+              const updated = [...prev];
+              updated[idx] = {
+                ...updated[idx],
+                objectUrl: plain.dataUrl,
+                remoteUrl: plain.url,
+                progress: 100,
+                status: "complete",
+                note: undefined,
+              };
+              return updated;
+            }
+            return [
+              {
+                id: targetId,
+                kind: "image",
+                senderId: msg.senderId,
+                senderName: msg.senderName,
+                isSelf: false,
+                timestamp: msg.timestamp,
+                fileName: plain.fileName || "shared-image.png",
+                mimeType: plain.mimeType || "image/png",
+                sizeBytes: plain.sizeBytes || 0,
+                objectUrl: plain.dataUrl,
+                remoteUrl: plain.url,
+                progress: 100,
+                status: "complete",
+              },
+              ...prev,
+            ];
+          });
           if (phaseRef.current === "host") {
             void broadcastFromHost(
               JSON.stringify({
                 type: "file-link",
-                id: msg.id,
+                id: targetId,
                 senderId: msg.senderId,
                 senderName: msg.senderName,
                 kind: "image",
@@ -495,31 +574,46 @@ export function LivePanel({
             );
           }
         } else if (plain.kind === "file-link" && plain.url) {
+          const targetId = plain.transferId || msg.id;
           const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
             ? "image"
             : "file";
-          setFeed((prev) => [
-            {
-              id: msg.id,
-              kind: itemKind,
-              senderId: msg.senderId,
-              senderName: msg.senderName,
-              isSelf: false,
-              timestamp: msg.timestamp,
-              fileName: plain.fileName || "shared-file",
-              mimeType: plain.mimeType || "application/octet-stream",
-              sizeBytes: plain.sizeBytes || 0,
-              remoteUrl: plain.url,
-              progress: 100,
-              status: "complete",
-            },
-            ...prev,
-          ]);
+          setFeed((prev) => {
+            const idx = prev.findIndex((item) => item.id === targetId);
+            if (idx >= 0) {
+              const updated = [...prev];
+              updated[idx] = {
+                ...updated[idx],
+                remoteUrl: plain.url,
+                progress: 100,
+                status: "complete",
+                note: undefined,
+              };
+              return updated;
+            }
+            return [
+              {
+                id: targetId,
+                kind: itemKind,
+                senderId: msg.senderId,
+                senderName: msg.senderName,
+                isSelf: false,
+                timestamp: msg.timestamp,
+                fileName: plain.fileName || "shared-file",
+                mimeType: plain.mimeType || "application/octet-stream",
+                sizeBytes: plain.sizeBytes || 0,
+                remoteUrl: plain.url,
+                progress: 100,
+                status: "complete",
+              },
+              ...prev,
+            ];
+          });
           if (phaseRef.current === "host") {
             void broadcastFromHost(
               JSON.stringify({
                 type: "file-link",
-                id: msg.id,
+                id: targetId,
                 senderId: msg.senderId,
                 senderName: msg.senderName,
                 kind: itemKind,
@@ -642,6 +736,33 @@ export function LivePanel({
           ]);
           if (phaseRef.current === "host" && fromPeerId) {
             void broadcastFromHost(rawData, fromPeerId);
+            if (relayPeersRef.current.length > 0) {
+              const canBridgeInline =
+                msg.kind === "image" &&
+                msg.sizeBytes <= MAX_INLINE_RELAY_IMAGE_BYTES;
+              const canBridgeBlob = storage?.fileBackend === "blob";
+              const sender = { id: msg.senderId, name: msg.senderName };
+              void postEncryptedRelay(
+                `${msg.transferId}:status`,
+                {
+                  kind: "file-status",
+                  transferId: msg.transferId,
+                  fileName: msg.fileName,
+                  mimeType: msg.mimeType,
+                  sizeBytes: msg.sizeBytes,
+                  status:
+                    canBridgeInline || canBridgeBlob
+                      ? "transferring"
+                      : "failed",
+                  note:
+                    canBridgeInline || canBridgeBlob
+                      ? "Receiving via Host..."
+                      : "Enable Vercel Blob to bridge large files to Relay devices.",
+                },
+                msg.timestamp,
+                sender
+              ).catch(() => {});
+            }
           }
           return;
         }
@@ -728,6 +849,7 @@ export function LivePanel({
                       transfer.meta.transferId,
                       {
                         kind: "image",
+                        transferId: transfer.meta.transferId,
                         dataUrl,
                         fileName: transfer.meta.fileName,
                         mimeType: transfer.meta.mimeType,
@@ -737,17 +859,50 @@ export function LivePanel({
                       sender
                     )
                   )
-                  .catch(() => {});
+                  .catch((err) => {
+                    void postEncryptedRelay(
+                      `${transfer.meta.transferId}:err`,
+                      {
+                        kind: "file-status",
+                        transferId: transfer.meta.transferId,
+                        fileName: transfer.meta.fileName,
+                        mimeType: transfer.meta.mimeType,
+                        sizeBytes: transfer.meta.sizeBytes,
+                        status: "failed",
+                        note:
+                          err instanceof Error
+                            ? err.message
+                            : "Relay image bridge failed.",
+                      },
+                      transfer.meta.timestamp,
+                      sender
+                    ).catch(() => {});
+                  });
               } else if (storage?.fileBackend === "blob") {
                 const bridgeFile = new File([blob], transfer.meta.fileName, {
                   type: transfer.meta.mimeType,
                 });
+                void postEncryptedRelay(
+                  `${transfer.meta.transferId}:uploading`,
+                  {
+                    kind: "file-status",
+                    transferId: transfer.meta.transferId,
+                    fileName: transfer.meta.fileName,
+                    mimeType: transfer.meta.mimeType,
+                    sizeBytes: transfer.meta.sizeBytes,
+                    status: "transferring",
+                    note: "Host uploading to Relay...",
+                  },
+                  transfer.meta.timestamp,
+                  sender
+                ).catch(() => {});
                 void uploadRelayBlobFile(bridgeFile, transfer.meta.kind)
                   .then((remoteUrl) =>
                     postEncryptedRelay(
                       transfer.meta.transferId,
                       {
                         kind: "file-link",
+                        transferId: transfer.meta.transferId,
                         url: remoteUrl,
                         fileName: transfer.meta.fileName,
                         mimeType: transfer.meta.mimeType,
@@ -757,7 +912,25 @@ export function LivePanel({
                       sender
                     )
                   )
-                  .catch(() => {});
+                  .catch((err) => {
+                    void postEncryptedRelay(
+                      `${transfer.meta.transferId}:err`,
+                      {
+                        kind: "file-status",
+                        transferId: transfer.meta.transferId,
+                        fileName: transfer.meta.fileName,
+                        mimeType: transfer.meta.mimeType,
+                        sizeBytes: transfer.meta.sizeBytes,
+                        status: "failed",
+                        note:
+                          err instanceof Error
+                            ? err.message
+                            : "Host Blob upload failed.",
+                      },
+                      transfer.meta.timestamp,
+                      sender
+                    ).catch(() => {});
+                  });
               }
             }
           }
@@ -1460,6 +1633,27 @@ export function LivePanel({
       try {
         const startTime = Date.now();
 
+        if (
+          channels.length > 0 &&
+          useRelay &&
+          storage?.fileBackend === "blob" &&
+          !(kind === "image" && file.size <= MAX_INLINE_RELAY_IMAGE_BYTES)
+        ) {
+          void postEncryptedRelay(
+            `${transferId}:status`,
+            {
+              kind: "file-status",
+              transferId,
+              fileName: file.name,
+              mimeType,
+              sizeBytes: file.size,
+              status: "transferring",
+              note: "Uploading for Relay devices...",
+            },
+            now
+          ).catch(() => {});
+        }
+
         // 1. Stream directly via WebRTC DataChannels to any P2P-connected peers
         if (channels.length > 0) {
           const startRaw = JSON.stringify({
@@ -1515,6 +1709,7 @@ export function LivePanel({
               transferId,
               {
                 kind: "image",
+                transferId,
                 dataUrl,
                 fileName: file.name,
                 mimeType,
@@ -1535,6 +1730,7 @@ export function LivePanel({
               transferId,
               {
                 kind: "file-link",
+                transferId,
                 url: remoteUrl,
                 fileName: file.name,
                 mimeType,
@@ -2086,6 +2282,15 @@ export function LivePanel({
                         </button>
                       )}
                     </div>
+                    {item.note && (
+                      <p
+                        className={`text-[11px] ${
+                          item.status === "failed" ? "text-danger" : "text-ink-muted"
+                        }`}
+                      >
+                        {item.note}
+                      </p>
+                    )}
                     {item.status === "transferring" && (
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
                         <div
@@ -2112,6 +2317,7 @@ export function LivePanel({
                               : ""}
                             {formatBytes(item.sizeBytes || 0)}
                             {item.speedMbps ? ` · ${item.speedMbps} MB/s` : ""}
+                            {item.note ? ` · ${item.note}` : ""}
                           </p>
                         </div>
                       </div>

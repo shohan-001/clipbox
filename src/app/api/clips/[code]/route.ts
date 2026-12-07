@@ -2,7 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { buildVdfSeed, verifySlothVdf } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
 import { createPresignedDownloadUrl, isR2Configured } from "@/lib/r2";
-import { deleteClip, getClip, sanitizeFileName } from "@/lib/storage";
+import {
+  createPresignedBlobGetUrl,
+  deleteClip,
+  extractPathnameFromBlobUrl,
+  getClip,
+  isBlobConfigured,
+  sanitizeFileName,
+} from "@/lib/storage";
 
 export async function GET(
   request: NextRequest,
@@ -56,6 +63,7 @@ export async function GET(
 
   const remainingSeconds = Math.max(0, Math.ceil((clip.expiresAt - Date.now()) / 1000));
   let downloadUrl: string | undefined;
+  let responseBlobUrl = clip.blobUrl;
 
   if (clip.r2Key) {
     if (!isR2Configured()) {
@@ -81,9 +89,43 @@ export async function GET(
   } else if (clip.blobUrl) {
     const forceAttachment =
       clip.kind === "file" || clip.mimeType === "image/svg+xml";
-    downloadUrl = forceAttachment
-      ? clip.blobDownloadUrl || clip.blobUrl
-      : clip.blobUrl;
+    const isPrivateBlob =
+      clip.blobAccess === "private" ||
+      clip.blobUrl.includes(".private.blob.vercel-storage.com");
+
+    if (isPrivateBlob) {
+      if (!isBlobConfigured()) {
+        return NextResponse.json(
+          { error: "Vercel Blob is not configured to serve this file." },
+          { status: 500 }
+        );
+      }
+      const pathname = clip.blobPathname || extractPathnameFromBlobUrl(clip.blobUrl);
+      if (!pathname) {
+        return NextResponse.json({ error: "Invalid Blob pathname." }, { status: 500 });
+      }
+      const urlTtlSec = clip.burnAfterRead
+        ? Math.max(300, CLIPBOARD_CONFIG.r2.burnDownloadTtlSeconds)
+        : Math.max(60, Math.min(remainingSeconds, 3600));
+      const validUntil = Math.trunc(Date.now() + urlTtlSec * 1000);
+
+      downloadUrl = await createPresignedBlobGetUrl(pathname, {
+        access: "private",
+        validUntil,
+        download: forceAttachment,
+      });
+      responseBlobUrl = forceAttachment
+        ? await createPresignedBlobGetUrl(pathname, {
+            access: "private",
+            validUntil,
+            download: false,
+          })
+        : downloadUrl;
+    } else {
+      downloadUrl = forceAttachment
+        ? clip.blobDownloadUrl || clip.blobUrl
+        : clip.blobUrl;
+    }
   }
 
   if (clip.burnAfterRead) {
@@ -98,8 +140,8 @@ export async function GET(
     if (downloadUrl) {
       return NextResponse.redirect(downloadUrl);
     }
-    if (clip.blobUrl) {
-      return NextResponse.redirect(clip.blobUrl);
+    if (responseBlobUrl) {
+      return NextResponse.redirect(responseBlobUrl);
     }
     if (clip.content && clip.content.startsWith("data:")) {
       const commaIdx = clip.content.indexOf(",");
@@ -123,7 +165,7 @@ export async function GET(
       code: clip.code,
       kind: clip.kind,
       content: clip.content,
-      blobUrl: clip.blobUrl,
+      blobUrl: responseBlobUrl,
       downloadUrl,
       mimeType: clip.mimeType,
       fileName: clip.fileName,

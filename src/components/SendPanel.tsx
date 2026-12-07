@@ -2,7 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element */
 
-import { upload as uploadToVercelBlob } from "@vercel/blob/client";
+import { uploadPresigned as uploadToVercelBlob } from "@vercel/blob/client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Check,
@@ -305,7 +305,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
             .slice(0, 120) || "file";
 
         const blob = await uploadToVercelBlob(`clips/u/${safeName}`, fileToSend, {
-          access: "public",
+          access: storage.blobAccess ?? "private",
           handleUploadUrl: "/api/clips/blob",
           contentType: mime,
           multipart: fileToSend.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
@@ -334,6 +334,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
             kind: "blob-complete",
             clipKind: kind,
             blobUrl: blob.url,
+            blobPathname: blob.pathname,
             fileName: fileToSend.name,
             mimeType: mime,
             sizeBytes: fileToSend.size,

@@ -14,14 +14,15 @@ import {
 import {
   deleteBlobPayload,
   generateUniqueCode,
-  getBlobReadWriteToken,
+  getBlobAccess,
   getStorageStatus,
   headBlobPayload,
+  isBlobConfigured,
   sanitizeFileName,
   saveClip,
   uploadBlobPayload,
 } from "@/lib/storage";
-import type { ClipKind, PowProof, StoredClip } from "@/lib/types";
+import type { BlobAccessMode, ClipKind, PowProof, StoredClip } from "@/lib/types";
 
 function clampTtl(raw: unknown): number {
   const parsed = typeof raw === "number" ? raw : Number(raw);
@@ -57,6 +58,8 @@ export async function POST(request: Request) {
     let r2SizeBytes: number | undefined;
     let blobUrl: string | undefined;
     let blobDownloadUrl: string | undefined;
+    let blobPathname: string | undefined;
+    let blobAccess: BlobAccessMode | undefined;
     let blobSizeBytes: number | undefined;
 
     if (contentType.includes("multipart/form-data")) {
@@ -218,7 +221,7 @@ export async function POST(request: Request) {
 
         r2SizeBytes = head.contentLength;
       } else if (body.kind === "blob-complete") {
-        if (!getBlobReadWriteToken()) {
+        if (!isBlobConfigured()) {
           return NextResponse.json(
             { error: "Vercel Blob is not configured on this deployment." },
             { status: 501 }
@@ -302,6 +305,8 @@ export async function POST(request: Request) {
 
         blobUrl = meta.url;
         blobDownloadUrl = meta.downloadUrl;
+        blobPathname = meta.pathname;
+        blobAccess = getBlobAccess();
         blobSizeBytes = meta.size;
       } else if (body.kind === "text") {
         textContent = typeof body.text === "string" ? body.text : "";
@@ -384,6 +389,8 @@ export async function POST(request: Request) {
         kind,
         blobUrl,
         blobDownloadUrl,
+        blobPathname,
+        blobAccess,
         mimeType,
         fileName,
         sizeBytes: blobSizeBytes!,
@@ -394,11 +401,14 @@ export async function POST(request: Request) {
     } else {
       const bytes = fileBytes!;
       if (status.blobEnabled) {
-        const blobUrl = await uploadBlobPayload(code, fileName!, mimeType, bytes);
+        const uploadedBlob = await uploadBlobPayload(code, fileName!, mimeType, bytes);
         clip = {
           code,
           kind,
-          blobUrl,
+          blobUrl: uploadedBlob.url,
+          blobDownloadUrl: uploadedBlob.downloadUrl,
+          blobPathname: uploadedBlob.pathname,
+          blobAccess: uploadedBlob.access,
           mimeType,
           fileName,
           sizeBytes: bytes.byteLength,

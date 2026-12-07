@@ -15,7 +15,10 @@ export interface ConnectedPeer {
 }
 
 export interface RelayPlainPayload {
-  kind: "text" | "image" | "file-link";
+  kind: "text" | "image" | "file-link" | "file-status";
+  transferId?: string;
+  status?: "transferring" | "failed";
+  note?: string;
   text?: string;
   dataUrl?: string;
   url?: string;
@@ -91,6 +94,7 @@ export interface LiveFeedItem {
   speedMbps?: number;
   objectUrl?: string;
   remoteUrl?: string;
+  note?: string;
   status: "transferring" | "complete" | "failed";
 }
 

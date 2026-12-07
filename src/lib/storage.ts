@@ -1,9 +1,17 @@
 import crypto from "node:crypto";
 import { Redis } from "@upstash/redis";
-import { BlobNotFoundError, del, head, put } from "@vercel/blob";
+import {
+  BlobNotFoundError,
+  del,
+  getDownloadUrl,
+  head,
+  issueSignedToken,
+  presignUrl,
+  put,
+} from "@vercel/blob";
 import { CLIPBOARD_CONFIG } from "./config";
 import { deleteR2Object, isR2Configured, sanitizeFileName } from "./r2";
-import type { FileBackend, StorageStatus, StoredClip } from "./types";
+import type { BlobAccessMode, FileBackend, StorageStatus, StoredClip } from "./types";
 
 export { sanitizeFileName };
 
@@ -57,10 +65,82 @@ export function getBlobReadWriteToken(): string | undefined {
   return undefined;
 }
 
+export function getBlobStoreId(): string | undefined {
+  const direct = process.env.BLOB_STORE_ID?.trim();
+  if (direct) return direct;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      key.endsWith("_STORE_ID") &&
+      typeof value === "string" &&
+      value.trim().startsWith("store_")
+    ) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+export function isBlobConfigured(): boolean {
+  return Boolean(getBlobStoreId() || getBlobReadWriteToken());
+}
+
+export function getBlobCommandOptions(): { token?: string; storeId?: string } {
+  const storeId = getBlobStoreId();
+  if (storeId) {
+    return { storeId };
+  }
+  const token = getBlobReadWriteToken();
+  if (token) {
+    return { token };
+  }
+  return {};
+}
+
+export function getBlobAccess(): BlobAccessMode {
+  const explicit = process.env.BLOB_ACCESS?.trim().toLowerCase();
+  if (explicit === "public" || explicit === "private") {
+    return explicit;
+  }
+  if (getBlobStoreId() && !getBlobReadWriteToken()) {
+    return "private";
+  }
+  return "public";
+}
+
+export function extractPathnameFromBlobUrl(blobUrl: string): string | null {
+  try {
+    const parsed = new URL(blobUrl);
+    const trimmed = parsed.pathname.replace(/^\/+/, "");
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function createPresignedBlobGetUrl(
+  pathname: string,
+  options: { access: BlobAccessMode; validUntil: number; download?: boolean }
+): Promise<string> {
+  const validUntil = Math.trunc(options.validUntil);
+  const signedToken = await issueSignedToken({
+    ...getBlobCommandOptions(),
+    pathname,
+    operations: ["get"],
+    validUntil,
+  });
+  const { presignedUrl } = await presignUrl(signedToken, {
+    operation: "get",
+    pathname,
+    access: options.access,
+    validUntil,
+  });
+  return options.download ? getDownloadUrl(presignedUrl) : presignedUrl;
+}
+
 export function getStorageStatus(): StorageStatus {
   const hasRedis = getRedisCredentials() !== null;
   const r2Enabled = isR2Configured();
-  const blobEnabled = Boolean(getBlobReadWriteToken());
+  const blobEnabled = isBlobConfigured();
 
   let fileBackend: FileBackend = "inline";
   let maxImageBytes: number = CLIPBOARD_CONFIG.limits.maxInlineRedisBytes;
@@ -80,6 +160,7 @@ export function getStorageStatus(): StorageStatus {
     driver: hasRedis ? "upstash-redis" : "memory",
     fileBackend,
     blobEnabled,
+    blobAccess: blobEnabled ? getBlobAccess() : undefined,
     r2Enabled,
     maxImageBytes,
     maxFileBytes,
@@ -124,9 +205,9 @@ export async function generateUniqueCode(): Promise<string> {
 }
 
 export async function headBlobPayload(blobUrl: string) {
-  const token = getBlobReadWriteToken();
+  const opts = getBlobCommandOptions();
   try {
-    return await head(blobUrl, token ? { token } : undefined);
+    return await head(blobUrl, Object.keys(opts).length ? opts : undefined);
   } catch (err) {
     if (err instanceof BlobNotFoundError) {
       return null;
@@ -136,8 +217,8 @@ export async function headBlobPayload(blobUrl: string) {
 }
 
 export async function deleteBlobPayload(blobUrl: string): Promise<void> {
-  const token = getBlobReadWriteToken();
-  await del(blobUrl, token ? { token } : undefined);
+  const opts = getBlobCommandOptions();
+  await del(blobUrl, Object.keys(opts).length ? opts : undefined);
 }
 
 export async function uploadBlobPayload(
@@ -145,16 +226,26 @@ export async function uploadBlobPayload(
   fileName: string,
   mimeType: string,
   bytes: Uint8Array
-): Promise<string> {
+): Promise<{
+  url: string;
+  downloadUrl: string;
+  pathname: string;
+  access: BlobAccessMode;
+}> {
   const safeName = sanitizeFileName(fileName);
-  const token = getBlobReadWriteToken();
+  const access = getBlobAccess();
   const blob = await put(`clips/${code}/${safeName}`, Buffer.from(bytes), {
-    access: "public",
+    access,
     contentType: mimeType || "application/octet-stream",
     addRandomSuffix: true,
-    ...(token ? { token } : {}),
+    ...getBlobCommandOptions(),
   });
-  return blob.url;
+  return {
+    url: blob.url,
+    downloadUrl: blob.downloadUrl,
+    pathname: blob.pathname,
+    access,
+  };
 }
 
 export async function saveClip(clip: StoredClip, ttlSeconds: number): Promise<void> {
@@ -202,14 +293,13 @@ export async function deleteClip(
     getMemoryStore().delete(clip.code);
   }
 
-  const blobToken = getBlobReadWriteToken();
   if (
     clip.blobUrl &&
     !options?.preserveBlobObject &&
-    blobToken
+    isBlobConfigured()
   ) {
     try {
-      await del(clip.blobUrl, { token: blobToken });
+      await deleteBlobPayload(clip.blobUrl);
     } catch {
       // Best-effort cleanup for burned blobs
     }

@@ -1,30 +1,41 @@
-import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
+import { issueSignedToken } from "@vercel/blob";
+import {
+  handleUploadPresigned,
+  type HandleUploadPresignedBody,
+} from "@vercel/blob/client";
 import { NextResponse } from "next/server";
 import { computeSha256Hex, verifyPow } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
-import { getBlobReadWriteToken } from "@/lib/storage";
+import { getBlobCommandOptions, isBlobConfigured } from "@/lib/storage";
 import type { PowProof } from "@/lib/types";
 
 export async function POST(request: Request) {
-  const blobToken = getBlobReadWriteToken();
-  if (!blobToken) {
+  if (!isBlobConfigured()) {
     return NextResponse.json(
       { error: "Vercel Blob is not configured on this deployment." },
       { status: 501 }
     );
   }
 
-  const body = (await request.json().catch(() => null)) as HandleUploadBody | null;
+  const body = (await request.json().catch(() => null)) as HandleUploadPresignedBody | null;
   if (!body || !("type" in body)) {
     return NextResponse.json({ error: "Invalid upload payload." }, { status: 400 });
   }
 
+  if (body.type !== "blob.generate-presigned-url") {
+    return NextResponse.json(
+      { error: "Unsupported Blob upload event type." },
+      { status: 400 }
+    );
+  }
+
   try {
-    const jsonResponse = await handleUpload({
-      token: blobToken,
+    const jsonResponse = await handleUploadPresigned({
+      webhookPublicKey:
+        process.env.BLOB_WEBHOOK_PUBLIC_KEY || "unused-client-presign-only",
       body,
       request,
-      onBeforeGenerateToken: async (pathname, clientPayload) => {
+      getSignedToken: async (pathname, clientPayload) => {
         if (!pathname.startsWith("clips/u/")) {
           throw new Error("Invalid upload path.");
         }
@@ -95,12 +106,30 @@ export async function POST(request: Request) {
           }
         }
 
-        return {
-          addRandomSuffix: true,
+        const validUntil = Math.trunc(
+          Date.now() + CLIPBOARD_CONFIG.blob.clientTokenTtlMs
+        );
+        const allowedContentTypes =
+          parsed.kind === "image" ? ["image/*"] : undefined;
+
+        const token = await issueSignedToken({
+          ...getBlobCommandOptions(),
+          pathname,
+          operations: ["put"],
+          validUntil,
           maximumSizeInBytes: maxAllowed,
-          allowedContentTypes: parsed.kind === "image" ? ["image/*"] : undefined,
-          validUntil: Date.now() + CLIPBOARD_CONFIG.blob.clientTokenTtlMs,
-          ttlDays: CLIPBOARD_CONFIG.blob.ttlDays,
+          ...(allowedContentTypes ? { allowedContentTypes } : {}),
+        });
+
+        return {
+          token,
+          urlOptions: {
+            addRandomSuffix: true,
+            maximumSizeInBytes: maxAllowed,
+            ...(allowedContentTypes ? { allowedContentTypes } : {}),
+            validUntil,
+            ttlDays: CLIPBOARD_CONFIG.blob.ttlDays,
+          },
         };
       },
     });
