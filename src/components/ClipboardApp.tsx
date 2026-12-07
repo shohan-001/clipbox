@@ -114,6 +114,7 @@ export function ClipboardApp({
           )}
           {tab === "live" && (
             <LivePanel
+              storage={storage}
               initialRoomCode={initialRoomCode}
               autoJoin={Boolean(initialRoomCode)}
               onFallbackToSend={() => setTab("send")}

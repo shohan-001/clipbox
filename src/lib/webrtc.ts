@@ -1,6 +1,7 @@
 export const RTC_ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
 ];
 
 export const LIVE_CHUNK_SIZE = 64 * 1024; // 64 KB chunks for smooth cross-browser WebRTC DataChannels
@@ -10,6 +11,17 @@ export interface ConnectedPeer {
   peerId: string;
   deviceName: string;
   state: string;
+  transport?: "p2p" | "relay";
+}
+
+export interface RelayPlainPayload {
+  kind: "text" | "image" | "file-link";
+  text?: string;
+  dataUrl?: string;
+  url?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
 }
 
 export type LiveWireMessage =
@@ -20,7 +32,11 @@ export type LiveWireMessage =
     }
   | {
       type: "peers";
-      peers: Array<{ peerId: string; deviceName: string }>;
+      peers: Array<{
+        peerId: string;
+        deviceName: string;
+        transport?: "p2p" | "relay";
+      }>;
     }
   | {
       type: "text";
@@ -61,7 +77,22 @@ export interface LiveFeedItem {
   progress?: number;
   speedMbps?: number;
   objectUrl?: string;
+  remoteUrl?: string;
   status: "transferring" | "complete" | "failed";
+}
+
+export async function fetchIceServers(): Promise<RTCIceServer[]> {
+  try {
+    const res = await fetch("/api/live/ice", { cache: "no-store" });
+    if (!res.ok) return RTC_ICE_SERVERS;
+    const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+      return data.iceServers;
+    }
+    return RTC_ICE_SERVERS;
+  } catch {
+    return RTC_ICE_SERVERS;
+  }
 }
 
 export function detectDeviceName(): string {
@@ -79,7 +110,7 @@ export function detectDeviceName(): string {
   if (/Edg\//i.test(ua)) browser = "Edge";
   else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browser = "Chrome";
   else if (/Firefox\//i.test(ua)) browser = "Firefox";
-  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+  else if (/Safari\//i.test(ua)) browser = "Safari";
 
   return browser ? `${os} ${browser}` : os;
 }
@@ -92,12 +123,13 @@ export function createClientId(): string {
 }
 
 /**
- * Waits for ICE gathering to finish (or up to timeoutMs) so the SDP contains candidates
- * for serverless single-shot signaling without needing trickle-ICE WebSockets.
+ * Waits for ICE gathering to collect srflx/relay candidates (up to maxTimeoutMs).
+ * Finishes 800ms after the first srflx/relay candidate so fast networks stay snappy
+ * while slower networks get up to 4.5s to gather public candidates.
  */
 export function gatherIceSdp(
   pc: RTCPeerConnection,
-  timeoutMs = 1800
+  maxTimeoutMs = 4500
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     if (pc.iceGatheringState === "complete" && pc.localDescription?.sdp) {
@@ -106,11 +138,15 @@ export function gatherIceSdp(
     }
 
     let settled = false;
+    let earlyTimer: number | null = null;
+
     const finish = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(maxTimer);
+      if (earlyTimer !== null) window.clearTimeout(earlyTimer);
       pc.removeEventListener("icegatheringstatechange", onState);
+      pc.removeEventListener("icecandidate", onCandidate);
       const sdp = pc.localDescription?.sdp;
       if (sdp) {
         resolve(sdp);
@@ -125,8 +161,19 @@ export function gatherIceSdp(
       }
     };
 
+    const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+      const cand = event.candidate?.candidate || "";
+      if (
+        (cand.includes(" typ srflx ") || cand.includes(" typ relay ")) &&
+        earlyTimer === null
+      ) {
+        earlyTimer = window.setTimeout(finish, 800);
+      }
+    };
+
     pc.addEventListener("icegatheringstatechange", onState);
-    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener("icecandidate", onCandidate);
+    const maxTimer = window.setTimeout(finish, maxTimeoutMs);
   });
 }
 

@@ -3,7 +3,7 @@
 Clean-room cross-device online clipboard built with **Next.js (App Router + TypeScript + Tailwind CSS)**, backed by **Upstash Redis** for 6-digit codes and **Cloudflare R2** for direct browser file/image uploads (with automatic Vercel Blob or local in-memory dev fallbacks).
 
 ## Features
-- **Live P2P (WebRTC DataChannels):** Connect 2+ open devices via a 6-digit code or QR code (`/live/<code>`) to stream text, pasted screenshots, and large files directly peer-to-peer with DTLS encryption — using **zero Redis or Blob storage** after the 2-second handshake, with a Host **Lock Room** toggle.
+- **Live P2P (WebRTC DataChannels + Auto E2EE Relay):** Connect 2+ open devices via a 6-digit code or QR code (`/live/<code>`) to stream text, pasted screenshots, and large files directly peer-to-peer with DTLS encryption — using **zero Redis or Blob storage** after pairing. If a strict NAT/firewall blocks direct P2P, ClipBox automatically falls back to an **AES-256-GCM end-to-end encrypted relay** (and optionally supports Cloudflare TURN via `CLOUDFLARE_TURN_TOKEN_ID` / `CLOUDFLARE_TURN_API_TOKEN`).
 - **Async Send & Retrieve with 6-digit codes** (`100000`–`999999`) or direct shareable URLs (`/<code>`).
 - **Text, Image, and File support** including `Ctrl+V` image paste and `navigator.clipboard.read()` ("Send Clipboard").
 - **Direct-to-storage multipart uploads** (bypassing Vercel's 4.5 MB limit):
