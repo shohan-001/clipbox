@@ -118,6 +118,7 @@ export async function POST(
   const body = (await request.json().catch(() => null)) as {
     action?: string;
     peerId?: string;
+    senderId?: string;
     deviceName?: string;
     sdp?: string;
     hostToken?: string;
@@ -268,13 +269,19 @@ export async function POST(
       typeof body.senderName === "string" && body.senderName.trim()
         ? body.senderName.trim().slice(0, 40)
         : "Device";
+    const senderId =
+      typeof body.hostToken === "string" &&
+      typeof body.senderId === "string" &&
+      PEER_ID_PATTERN.test(body.senderId)
+        ? body.senderId
+        : body.peerId;
 
     const res = await postRelayMessage(
       room,
       body.peerId,
       {
         id: body.id.slice(0, 64),
-        senderId: body.peerId,
+        senderId,
         senderName,
         iv: body.iv,
         ciphertext: body.ciphertext,

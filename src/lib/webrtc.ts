@@ -60,6 +60,19 @@ export type LiveWireMessage =
   | {
       type: "file-end";
       transferId: string;
+    }
+  | {
+      type: "file-link";
+      id: string;
+      senderId: string;
+      senderName: string;
+      kind: "image" | "file";
+      url?: string;
+      dataUrl?: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      timestamp: number;
     };
 
 export interface LiveFeedItem {

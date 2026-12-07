@@ -2,10 +2,12 @@ import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { NextResponse } from "next/server";
 import { computeSha256Hex, verifyPow } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
+import { getBlobReadWriteToken } from "@/lib/storage";
 import type { PowProof } from "@/lib/types";
 
 export async function POST(request: Request) {
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
+  const blobToken = getBlobReadWriteToken();
+  if (!blobToken) {
     return NextResponse.json(
       { error: "Vercel Blob is not configured on this deployment." },
       { status: 501 }
@@ -19,6 +21,7 @@ export async function POST(request: Request) {
 
   try {
     const jsonResponse = await handleUpload({
+      token: blobToken,
       body,
       request,
       onBeforeGenerateToken: async (pathname, clientPayload) => {

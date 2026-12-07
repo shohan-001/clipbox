@@ -42,10 +42,25 @@ export function getSharedRedisClient(): Redis | null {
   return getRedisClient();
 }
 
+export function getBlobReadWriteToken(): string | undefined {
+  const direct = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+  if (direct) return direct;
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      key.endsWith("_READ_WRITE_TOKEN") &&
+      typeof value === "string" &&
+      value.trim().startsWith("vercel_blob_rw_")
+    ) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
 export function getStorageStatus(): StorageStatus {
   const hasRedis = getRedisCredentials() !== null;
   const r2Enabled = isR2Configured();
-  const blobEnabled = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+  const blobEnabled = Boolean(getBlobReadWriteToken());
 
   let fileBackend: FileBackend = "inline";
   let maxImageBytes: number = CLIPBOARD_CONFIG.limits.maxInlineRedisBytes;
@@ -109,8 +124,9 @@ export async function generateUniqueCode(): Promise<string> {
 }
 
 export async function headBlobPayload(blobUrl: string) {
+  const token = getBlobReadWriteToken();
   try {
-    return await head(blobUrl);
+    return await head(blobUrl, token ? { token } : undefined);
   } catch (err) {
     if (err instanceof BlobNotFoundError) {
       return null;
@@ -120,7 +136,8 @@ export async function headBlobPayload(blobUrl: string) {
 }
 
 export async function deleteBlobPayload(blobUrl: string): Promise<void> {
-  await del(blobUrl);
+  const token = getBlobReadWriteToken();
+  await del(blobUrl, token ? { token } : undefined);
 }
 
 export async function uploadBlobPayload(
@@ -130,10 +147,12 @@ export async function uploadBlobPayload(
   bytes: Uint8Array
 ): Promise<string> {
   const safeName = sanitizeFileName(fileName);
+  const token = getBlobReadWriteToken();
   const blob = await put(`clips/${code}/${safeName}`, Buffer.from(bytes), {
     access: "public",
     contentType: mimeType || "application/octet-stream",
     addRandomSuffix: true,
+    ...(token ? { token } : {}),
   });
   return blob.url;
 }
@@ -183,13 +202,14 @@ export async function deleteClip(
     getMemoryStore().delete(clip.code);
   }
 
+  const blobToken = getBlobReadWriteToken();
   if (
     clip.blobUrl &&
     !options?.preserveBlobObject &&
-    process.env.BLOB_READ_WRITE_TOKEN
+    blobToken
   ) {
     try {
-      await del(clip.blobUrl);
+      await del(clip.blobUrl, { token: blobToken });
     } catch {
       // Best-effort cleanup for burned blobs
     }

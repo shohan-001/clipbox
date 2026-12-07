@@ -14,6 +14,7 @@ import {
 import {
   deleteBlobPayload,
   generateUniqueCode,
+  getBlobReadWriteToken,
   getStorageStatus,
   headBlobPayload,
   sanitizeFileName,
@@ -217,7 +218,7 @@ export async function POST(request: Request) {
 
         r2SizeBytes = head.contentLength;
       } else if (body.kind === "blob-complete") {
-        if (!process.env.BLOB_READ_WRITE_TOKEN) {
+        if (!getBlobReadWriteToken()) {
           return NextResponse.json(
             { error: "Vercel Blob is not configured on this deployment." },
             { status: 501 }

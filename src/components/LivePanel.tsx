@@ -160,6 +160,7 @@ export function LivePanel({
   const guestPcRef = useRef<RTCPeerConnection | null>(null);
   const guestChannelRef = useRef<RTCDataChannel | null>(null);
   const incomingRef = useRef<Map<string, IncomingTransfer>>(new Map());
+  const channelQueuesRef = useRef<Map<RTCDataChannel, Promise<void>>>(new Map());
   const objectUrlsRef = useRef<string[]>([]);
   const pollTimerRef = useRef<number | null>(null);
   const guestPollStopRef = useRef<boolean>(false);
@@ -227,6 +228,7 @@ export function LivePanel({
     guestPcRef.current = null;
 
     incomingRef.current.clear();
+    channelQueuesRef.current.clear();
     lastSeqRef.current = 0;
     seenIdsRef.current.clear();
     setPeers([]);
@@ -311,6 +313,18 @@ export function LivePanel({
     }
   }, []);
 
+  const enqueueChannelSend = useCallback(
+    (channel: RTCDataChannel, data: string | ArrayBuffer): Promise<void> => {
+      const prev = channelQueuesRef.current.get(channel) ?? Promise.resolve();
+      const next = prev
+        .catch(() => {})
+        .then(() => sendChannelWithBackpressure(channel, data));
+      channelQueuesRef.current.set(channel, next);
+      return next;
+    },
+    []
+  );
+
   const broadcastFromHost = useCallback(
     async (data: string | ArrayBuffer, excludePeerId?: string) => {
       const targets = Array.from(hostPeersRef.current.values()).filter(
@@ -318,18 +332,19 @@ export function LivePanel({
       );
       await Promise.all(
         targets.map((target) =>
-          sendChannelWithBackpressure(target.channel!, data).catch(() => {})
+          enqueueChannelSend(target.channel!, data).catch(() => {})
         )
       );
     },
-    []
+    [enqueueChannelSend]
   );
 
   const postEncryptedRelay = useCallback(
     async (
       id: string,
       payload: RelayPlainPayload,
-      timestamp: number
+      timestamp: number,
+      overrideSender?: { id: string; name: string }
     ): Promise<void> => {
       const key = roomKeyRef.current;
       const room = roomCodeRef.current;
@@ -341,9 +356,10 @@ export function LivePanel({
         body: JSON.stringify({
           action: "relay-send",
           peerId: selfIdRef.current,
+          senderId: overrideSender?.id,
           hostToken: phaseRef.current === "host" ? hostTokenRef.current : undefined,
           id,
-          senderName: deviceNameRef.current,
+          senderName: overrideSender?.name ?? deviceNameRef.current,
           iv,
           ciphertext,
           timestamp,
@@ -353,6 +369,44 @@ export function LivePanel({
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errData.error || "Encrypted relay send failed.");
       }
+    },
+    []
+  );
+
+  const uploadRelayBlobFile = useCallback(
+    async (
+      file: File,
+      kind: "image" | "file",
+      onProgress?: (pct: number) => void
+    ): Promise<string> => {
+      const mimeType = file.type || "application/octet-stream";
+      const blobPow = CLIPBOARD_CONFIG.antiAbuse.enablePow
+        ? await solvePow(
+            await computeSha256Hex(`${kind}:${file.name}:${file.size}:${mimeType}`)
+          )
+        : undefined;
+      const safeName =
+        (file.name.split(/[/\\]/).pop() || "file")
+          .replace(/[^a-zA-Z0-9._-]/g, "_")
+          .slice(0, 120) || "file";
+
+      const blob = await uploadToVercelBlob(`clips/u/${safeName}`, file, {
+        access: "public",
+        handleUploadUrl: "/api/clips/blob",
+        contentType: mimeType,
+        multipart: file.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
+        clientPayload: JSON.stringify({
+          kind,
+          fileName: file.name,
+          mimeType,
+          sizeBytes: file.size,
+          pow: blobPow,
+        }),
+        onUploadProgress: ({ percentage }) => {
+          onProgress?.(Math.min(99, Math.round(percentage)));
+        },
+      });
+      return kind === "file" ? blob.downloadUrl || blob.url : blob.url;
     },
     []
   );
@@ -423,11 +477,31 @@ export function LivePanel({
             },
             ...prev,
           ]);
+          if (phaseRef.current === "host") {
+            void broadcastFromHost(
+              JSON.stringify({
+                type: "file-link",
+                id: msg.id,
+                senderId: msg.senderId,
+                senderName: msg.senderName,
+                kind: "image",
+                dataUrl: plain.dataUrl,
+                url: plain.url,
+                fileName: plain.fileName || "shared-image.png",
+                mimeType: plain.mimeType || "image/png",
+                sizeBytes: plain.sizeBytes || 0,
+                timestamp: msg.timestamp,
+              } satisfies LiveWireMessage)
+            );
+          }
         } else if (plain.kind === "file-link" && plain.url) {
+          const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
+            ? "image"
+            : "file";
           setFeed((prev) => [
             {
               id: msg.id,
-              kind: plain.mimeType?.startsWith("image/") ? "image" : "file",
+              kind: itemKind,
               senderId: msg.senderId,
               senderName: msg.senderName,
               isSelf: false,
@@ -441,6 +515,22 @@ export function LivePanel({
             },
             ...prev,
           ]);
+          if (phaseRef.current === "host") {
+            void broadcastFromHost(
+              JSON.stringify({
+                type: "file-link",
+                id: msg.id,
+                senderId: msg.senderId,
+                senderName: msg.senderName,
+                kind: itemKind,
+                url: plain.url,
+                fileName: plain.fileName || "shared-file",
+                mimeType: plain.mimeType || "application/octet-stream",
+                sizeBytes: plain.sizeBytes || 0,
+                timestamp: msg.timestamp,
+              } satisfies LiveWireMessage)
+            );
+          }
         }
       }
     },
@@ -556,10 +646,40 @@ export function LivePanel({
           return;
         }
 
+        if (msg.type === "file-link") {
+          if (msg.senderId === selfIdRef.current || seenIdsRef.current.has(msg.id)) {
+            return;
+          }
+          seenIdsRef.current.add(msg.id);
+          setFeed((prev) => [
+            {
+              id: msg.id,
+              kind: msg.kind,
+              senderId: msg.senderId,
+              senderName: msg.senderName,
+              isSelf: false,
+              timestamp: msg.timestamp,
+              fileName: msg.fileName,
+              mimeType: msg.mimeType,
+              sizeBytes: msg.sizeBytes,
+              objectUrl: msg.dataUrl,
+              remoteUrl: msg.url,
+              progress: 100,
+              status: "complete",
+            },
+            ...prev,
+          ]);
+          if (phaseRef.current === "host" && fromPeerId) {
+            void broadcastFromHost(rawData, fromPeerId);
+          }
+          return;
+        }
+
         if (msg.type === "file-end") {
           const transfer = incomingRef.current.get(msg.transferId);
           if (transfer) {
             incomingRef.current.delete(msg.transferId);
+            seenIdsRef.current.add(msg.transferId);
             const parts = transfer.chunks.map((c) => {
               const copy = new Uint8Array(c.byteLength);
               copy.set(c);
@@ -588,6 +708,58 @@ export function LivePanel({
                   : item
               )
             );
+
+            // Bridge P2P guest's file/image to any Relay-connected guests
+            if (phaseRef.current === "host" && relayPeersRef.current.length > 0) {
+              const sender = {
+                id: transfer.meta.senderId,
+                name: transfer.meta.senderName,
+              };
+              if (
+                transfer.meta.kind === "image" &&
+                blob.size <= MAX_INLINE_RELAY_IMAGE_BYTES
+              ) {
+                const bridgeFile = new File([blob], transfer.meta.fileName, {
+                  type: transfer.meta.mimeType,
+                });
+                void fileToDataUrl(bridgeFile)
+                  .then((dataUrl) =>
+                    postEncryptedRelay(
+                      transfer.meta.transferId,
+                      {
+                        kind: "image",
+                        dataUrl,
+                        fileName: transfer.meta.fileName,
+                        mimeType: transfer.meta.mimeType,
+                        sizeBytes: transfer.meta.sizeBytes,
+                      },
+                      transfer.meta.timestamp,
+                      sender
+                    )
+                  )
+                  .catch(() => {});
+              } else if (storage?.fileBackend === "blob") {
+                const bridgeFile = new File([blob], transfer.meta.fileName, {
+                  type: transfer.meta.mimeType,
+                });
+                void uploadRelayBlobFile(bridgeFile, transfer.meta.kind)
+                  .then((remoteUrl) =>
+                    postEncryptedRelay(
+                      transfer.meta.transferId,
+                      {
+                        kind: "file-link",
+                        url: remoteUrl,
+                        fileName: transfer.meta.fileName,
+                        mimeType: transfer.meta.mimeType,
+                        sizeBytes: transfer.meta.sizeBytes,
+                      },
+                      transfer.meta.timestamp,
+                      sender
+                    )
+                  )
+                  .catch(() => {});
+              }
+            }
           }
           if (phaseRef.current === "host" && fromPeerId) {
             void broadcastFromHost(rawData, fromPeerId);
@@ -631,7 +803,13 @@ export function LivePanel({
         }
       }
     },
-    [broadcastFromHost, syncHostPeerList]
+    [
+      broadcastFromHost,
+      postEncryptedRelay,
+      storage?.fileBackend,
+      syncHostPeerList,
+      uploadRelayBlobFile,
+    ]
   );
 
   const acceptOfferAsHost = useCallback(
@@ -674,6 +852,7 @@ export function LivePanel({
           syncHostPeerList();
         };
         channel.onclose = () => {
+          channelQueuesRef.current.delete(channel);
           hostPeersRef.current.delete(offer.peerId);
           syncHostPeerList();
         };
@@ -1203,7 +1382,7 @@ export function LivePanel({
           text: trimmed,
           timestamp: now,
         } satisfies LiveWireMessage);
-        await Promise.all(channels.map((ch) => sendChannelWithBackpressure(ch, raw)));
+        await Promise.all(channels.map((ch) => enqueueChannelSend(ch, raw)));
       }
 
       if (useRelay) {
@@ -1295,7 +1474,7 @@ export function LivePanel({
             timestamp: now,
           } satisfies LiveWireMessage);
           await Promise.all(
-            channels.map((ch) => sendChannelWithBackpressure(ch, startRaw))
+            channels.map((ch) => enqueueChannelSend(ch, startRaw))
           );
 
           let offset = 0;
@@ -1304,7 +1483,7 @@ export function LivePanel({
             const buf = await slice.arrayBuffer();
             const framed = encodeBinaryChunk(transferId, new Uint8Array(buf));
             await Promise.all(
-              channels.map((ch) => sendChannelWithBackpressure(ch, framed))
+              channels.map((ch) => enqueueChannelSend(ch, framed))
             );
             offset += buf.byteLength;
             const pct = Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100));
@@ -1324,7 +1503,7 @@ export function LivePanel({
             transferId,
           } satisfies LiveWireMessage);
           await Promise.all(
-            channels.map((ch) => sendChannelWithBackpressure(ch, endRaw))
+            channels.map((ch) => enqueueChannelSend(ch, endRaw))
           );
         }
 
@@ -1344,47 +1523,19 @@ export function LivePanel({
               now
             );
           } else if (storage?.fileBackend === "blob") {
-            const blobPow = CLIPBOARD_CONFIG.antiAbuse.enablePow
-              ? await solvePow(
-                  await computeSha256Hex(`${kind}:${file.name}:${file.size}:${mimeType}`)
+            const remoteUrl = await uploadRelayBlobFile(file, kind, (pct) => {
+              setFeed((prev) =>
+                prev.map((item) =>
+                  item.id === transferId ? { ...item, progress: pct } : item
                 )
-              : undefined;
-            const safeName =
-              (file.name.split(/[/\\]/).pop() || "file")
-                .replace(/[^a-zA-Z0-9._-]/g, "_")
-                .slice(0, 120) || "file";
-
-            const blob = await uploadToVercelBlob(`clips/u/${safeName}`, file, {
-              access: "public",
-              handleUploadUrl: "/api/clips/blob",
-              contentType: mimeType,
-              multipart: file.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
-              clientPayload: JSON.stringify({
-                kind,
-                fileName: file.name,
-                mimeType,
-                sizeBytes: file.size,
-                pow: blobPow,
-              }),
-              onUploadProgress: ({ percentage }) => {
-                setFeed((prev) =>
-                  prev.map((item) =>
-                    item.id === transferId
-                      ? {
-                          ...item,
-                          progress: Math.min(99, Math.round(percentage)),
-                        }
-                      : item
-                  )
-                );
-              },
+              );
             });
 
             await postEncryptedRelay(
               transferId,
               {
                 kind: "file-link",
-                url: kind === "file" ? blob.downloadUrl || blob.url : blob.url,
+                url: remoteUrl,
                 fileName: file.name,
                 mimeType,
                 sizeBytes: file.size,
@@ -1423,7 +1574,7 @@ export function LivePanel({
         setError(err instanceof Error ? err.message : "File transfer failed.");
       }
     },
-    [postEncryptedRelay, storage?.fileBackend]
+    [enqueueChannelSend, postEncryptedRelay, storage?.fileBackend, uploadRelayBlobFile]
   );
 
   // Support Ctrl+V image paste directly into the Live room
