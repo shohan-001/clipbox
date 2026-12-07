@@ -38,6 +38,10 @@ function getRedisClient(): Redis | null {
   return cachedRedisClient;
 }
 
+export function getSharedRedisClient(): Redis | null {
+  return getRedisClient();
+}
+
 export function getStorageStatus(): StorageStatus {
   const hasRedis = getRedisCredentials() !== null;
   const r2Enabled = isR2Configured();

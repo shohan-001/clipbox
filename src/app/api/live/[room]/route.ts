@@ -1,0 +1,211 @@
+import { NextRequest, NextResponse } from "next/server";
+import {
+  closeLiveRoom,
+  consumeGuestAnswer,
+  consumeHostOffers,
+  getLiveRoom,
+  setLiveRoomLocked,
+  submitGuestOffer,
+  submitHostAnswer,
+} from "@/lib/live-signaling";
+
+const PEER_ID_PATTERN = /^[a-zA-Z0-9_-]{6,64}$/;
+const MAX_SDP_LENGTH = 65_536;
+
+export async function GET(
+  request: NextRequest,
+  { params }: { params: Promise<{ room: string }> }
+) {
+  const { room } = await params;
+  if (!/^\d{6}$/.test(room)) {
+    return NextResponse.json({ error: "Invalid 6-digit room code." }, { status: 400 });
+  }
+
+  const role = request.nextUrl.searchParams.get("role");
+  if (role === "host") {
+    const token =
+      request.headers.get("x-host-token") ||
+      request.nextUrl.searchParams.get("token") ||
+      "";
+    if (!token) {
+      return NextResponse.json({ error: "Missing host token." }, { status: 401 });
+    }
+    const result = await consumeHostOffers(room, token);
+    if (!result.ok) {
+      return NextResponse.json(
+        { error: result.status === 404 ? "Room not found or expired." : "Unauthorized." },
+        { status: result.status }
+      );
+    }
+    return NextResponse.json(
+      { locked: result.locked, offers: result.offers },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (role === "guest") {
+    const peerId = request.nextUrl.searchParams.get("peerId") || "";
+    if (!PEER_ID_PATTERN.test(peerId)) {
+      return NextResponse.json({ error: "Invalid peerId." }, { status: 400 });
+    }
+    const result = await consumeGuestAnswer(room, peerId);
+    if (!result.roomOpen) {
+      return NextResponse.json(
+        { error: "Live room not found or expired." },
+        { status: 404 }
+      );
+    }
+    return NextResponse.json(
+      { answer: result.answer },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const meta = await getLiveRoom(room);
+  if (!meta) {
+    return NextResponse.json({ error: "Live room not found or expired." }, { status: 404 });
+  }
+  return NextResponse.json(
+    { room: meta.room, hostName: meta.hostName, locked: meta.locked },
+    { headers: { "Cache-Control": "no-store" } }
+  );
+}
+
+export async function POST(
+  request: NextRequest,
+  { params }: { params: Promise<{ room: string }> }
+) {
+  const { room } = await params;
+  if (!/^\d{6}$/.test(room)) {
+    return NextResponse.json({ error: "Invalid 6-digit room code." }, { status: 400 });
+  }
+
+  const body = (await request.json().catch(() => null)) as {
+    action?: string;
+    peerId?: string;
+    deviceName?: string;
+    sdp?: string;
+    hostToken?: string;
+    locked?: boolean;
+  } | null;
+
+  if (!body || typeof body.action !== "string") {
+    return NextResponse.json({ error: "Invalid signaling payload." }, { status: 400 });
+  }
+
+  if (body.action === "offer") {
+    if (
+      typeof body.peerId !== "string" ||
+      !PEER_ID_PATTERN.test(body.peerId) ||
+      typeof body.sdp !== "string" ||
+      body.sdp.length === 0 ||
+      body.sdp.length > MAX_SDP_LENGTH
+    ) {
+      return NextResponse.json({ error: "Invalid WebRTC offer." }, { status: 400 });
+    }
+    const deviceName =
+      typeof body.deviceName === "string" && body.deviceName.trim()
+        ? body.deviceName.trim().slice(0, 40)
+        : "Guest Device";
+
+    const res = await submitGuestOffer(room, {
+      peerId: body.peerId,
+      deviceName,
+      sdp: body.sdp,
+      createdAt: Date.now(),
+    });
+    if (!res.ok) {
+      if (res.reason === "not_found") {
+        return NextResponse.json(
+          { error: "Live room not found or expired." },
+          { status: 404 }
+        );
+      }
+      if (res.reason === "locked") {
+        return NextResponse.json(
+          { error: "This live room is locked by the host." },
+          { status: 423 }
+        );
+      }
+      return NextResponse.json(
+        { error: "Too many pending joins in this room. Try again shortly." },
+        { status: 429 }
+      );
+    }
+    return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (body.action === "answer") {
+    if (
+      typeof body.hostToken !== "string" ||
+      !body.hostToken ||
+      typeof body.peerId !== "string" ||
+      !PEER_ID_PATTERN.test(body.peerId) ||
+      typeof body.sdp !== "string" ||
+      body.sdp.length === 0 ||
+      body.sdp.length > MAX_SDP_LENGTH
+    ) {
+      return NextResponse.json({ error: "Invalid WebRTC answer." }, { status: 400 });
+    }
+    const res = await submitHostAnswer(room, body.hostToken, {
+      peerId: body.peerId,
+      hostName: "Host",
+      sdp: body.sdp,
+      createdAt: Date.now(),
+    });
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: res.status === 404 ? "Room not found." : "Unauthorized." },
+        { status: res.status }
+      );
+    }
+    return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (body.action === "lock") {
+    if (typeof body.hostToken !== "string" || typeof body.locked !== "boolean") {
+      return NextResponse.json({ error: "Invalid lock payload." }, { status: 400 });
+    }
+    const res = await setLiveRoomLocked(room, body.hostToken, body.locked);
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: res.status === 404 ? "Room not found." : "Unauthorized." },
+        { status: res.status }
+      );
+    }
+    return NextResponse.json(
+      { ok: true, locked: body.locked },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  return NextResponse.json({ error: "Unsupported signaling action." }, { status: 400 });
+}
+
+export async function DELETE(
+  request: NextRequest,
+  { params }: { params: Promise<{ room: string }> }
+) {
+  const { room } = await params;
+  if (!/^\d{6}$/.test(room)) {
+    return NextResponse.json({ error: "Invalid 6-digit room code." }, { status: 400 });
+  }
+
+  let token = request.headers.get("x-host-token") || "";
+  if (!token) {
+    const body = (await request.json().catch(() => null)) as { hostToken?: string } | null;
+    token = body?.hostToken || "";
+  }
+  if (!token) {
+    return NextResponse.json({ error: "Missing host token." }, { status: 401 });
+  }
+
+  const res = await closeLiveRoom(room, token);
+  if (!res.ok) {
+    return NextResponse.json(
+      { error: res.status === 404 ? "Room already closed." : "Unauthorized." },
+      { status: res.status }
+    );
+  }
+  return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+}

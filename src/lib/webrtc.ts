@@ -1,0 +1,194 @@
+export const RTC_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:stun.l.google.com:19302" },
+];
+
+export const LIVE_CHUNK_SIZE = 64 * 1024; // 64 KB chunks for smooth cross-browser WebRTC DataChannels
+const HEADER_BYTES = 36; // Standard UUID string length (36 ASCII chars)
+
+export interface ConnectedPeer {
+  peerId: string;
+  deviceName: string;
+  state: string;
+}
+
+export type LiveWireMessage =
+  | {
+      type: "hello";
+      peerId: string;
+      deviceName: string;
+    }
+  | {
+      type: "peers";
+      peers: Array<{ peerId: string; deviceName: string }>;
+    }
+  | {
+      type: "text";
+      id: string;
+      senderId: string;
+      senderName: string;
+      text: string;
+      timestamp: number;
+    }
+  | {
+      type: "file-start";
+      transferId: string;
+      senderId: string;
+      senderName: string;
+      kind: "image" | "file";
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      timestamp: number;
+    }
+  | {
+      type: "file-end";
+      transferId: string;
+    };
+
+export interface LiveFeedItem {
+  id: string;
+  kind: "text" | "image" | "file";
+  senderId: string;
+  senderName: string;
+  isSelf: boolean;
+  timestamp: number;
+  text?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  receivedBytes?: number;
+  progress?: number;
+  speedMbps?: number;
+  objectUrl?: string;
+  status: "transferring" | "complete" | "failed";
+}
+
+export function detectDeviceName(): string {
+  if (typeof navigator === "undefined") return "My Device";
+  const ua = navigator.userAgent;
+  let os = "Device";
+  if (/iPhone/i.test(ua)) os = "iPhone";
+  else if (/iPad/i.test(ua)) os = "iPad";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Macintosh|Mac OS X/i.test(ua)) os = "Mac";
+  else if (/Linux/i.test(ua)) os = "Linux";
+
+  let browser = "";
+  if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browser = "Chrome";
+  else if (/Firefox\//i.test(ua)) browser = "Firefox";
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+
+  return browser ? `${os} ${browser}` : os;
+}
+
+export function createClientId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 10)}`.padEnd(36, "0").slice(0, 36);
+}
+
+/**
+ * Waits for ICE gathering to finish (or up to timeoutMs) so the SDP contains candidates
+ * for serverless single-shot signaling without needing trickle-ICE WebSockets.
+ */
+export function gatherIceSdp(
+  pc: RTCPeerConnection,
+  timeoutMs = 1800
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (pc.iceGatheringState === "complete" && pc.localDescription?.sdp) {
+      resolve(pc.localDescription.sdp);
+      return;
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pc.removeEventListener("icegatheringstatechange", onState);
+      const sdp = pc.localDescription?.sdp;
+      if (sdp) {
+        resolve(sdp);
+      } else {
+        reject(new Error("WebRTC local description unavailable."));
+      }
+    };
+
+    const onState = () => {
+      if (pc.iceGatheringState === "complete") {
+        finish();
+      }
+    };
+
+    pc.addEventListener("icegatheringstatechange", onState);
+    const timer = window.setTimeout(finish, timeoutMs);
+  });
+}
+
+export function encodeBinaryChunk(
+  transferId: string,
+  chunk: Uint8Array
+): ArrayBuffer {
+  const paddedId = transferId.padEnd(HEADER_BYTES, " ").slice(0, HEADER_BYTES);
+  const out = new Uint8Array(HEADER_BYTES + chunk.byteLength);
+  for (let i = 0; i < HEADER_BYTES; i++) {
+    out[i] = paddedId.charCodeAt(i);
+  }
+  out.set(chunk, HEADER_BYTES);
+  return out.buffer;
+}
+
+export function decodeBinaryChunk(
+  buffer: ArrayBuffer
+): { transferId: string; chunk: Uint8Array } | null {
+  if (buffer.byteLength <= HEADER_BYTES) return null;
+  const view = new Uint8Array(buffer);
+  let transferId = "";
+  for (let i = 0; i < HEADER_BYTES; i++) {
+    transferId += String.fromCharCode(view[i]);
+  }
+  return {
+    transferId: transferId.trim(),
+    chunk: view.subarray(HEADER_BYTES),
+  };
+}
+
+export async function sendChannelWithBackpressure(
+  channel: RTCDataChannel,
+  data: string | ArrayBuffer
+): Promise<void> {
+  if (channel.readyState !== "open") {
+    throw new Error("Peer channel is not open.");
+  }
+
+  channel.bufferedAmountLowThreshold = 256 * 1024;
+  if (channel.bufferedAmount > 1024 * 1024) {
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        channel.removeEventListener("bufferedamountlow", onLow);
+        channel.removeEventListener("close", onClose);
+      };
+      const onLow = () => {
+        cleanup();
+        resolve();
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error("Peer disconnected during transfer."));
+      };
+      channel.addEventListener("bufferedamountlow", onLow);
+      channel.addEventListener("close", onClose);
+    });
+  }
+
+  if (typeof data === "string") {
+    channel.send(data);
+  } else {
+    channel.send(data);
+  }
+}

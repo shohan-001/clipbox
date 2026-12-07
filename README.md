@@ -3,7 +3,8 @@
 Clean-room cross-device online clipboard built with **Next.js (App Router + TypeScript + Tailwind CSS)**, backed by **Upstash Redis** for 6-digit codes and **Cloudflare R2** for direct browser file/image uploads (with automatic Vercel Blob or local in-memory dev fallbacks).
 
 ## Features
-- **Send & Retrieve with 6-digit codes** (`100000`–`999999`) or direct shareable URLs (`/<code >`).
+- **Live P2P (WebRTC DataChannels):** Connect 2+ open devices via a 6-digit code or QR code (`/live/<code>`) to stream text, pasted screenshots, and large files directly peer-to-peer with DTLS encryption — using **zero Redis or Blob storage** after the 2-second handshake, with a Host **Lock Room** toggle.
+- **Async Send & Retrieve with 6-digit codes** (`100000`–`999999`) or direct shareable URLs (`/<code>`).
 - **Text, Image, and File support** including `Ctrl+V` image paste and `navigator.clipboard.read()` ("Send Clipboard").
 - **Direct-to-storage multipart uploads** (bypassing Vercel's 4.5 MB limit):
   - **Vercel Blob:** up to **50 MB** images / **500 MB** files (auto-expires after 1 day via `ttlDays: 1`)
