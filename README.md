@@ -1,36 +1,58 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ClipBoard
 
-## Getting Started
+Clean-room cross-device online clipboard built with **Next.js (App Router + TypeScript + Tailwind CSS)**, backed by **Upstash Redis** for 6-digit codes and **Cloudflare R2** for direct browser file/image uploads (with automatic Vercel Blob or local in-memory dev fallbacks).
 
-First, run the development server:
+## Features
+- **Send & Retrieve with 6-digit codes** (`100000`–`999999`) or direct shareable URLs (`/<code >`).
+- **Text, Image, and File support** including `Ctrl+V` image paste and `navigator.clipboard.read()` ("Send Clipboard").
+- **Direct-to-R2 presigned uploads** (up to **25 MB** images / **100 MB** files, bypassing Vercel's 4.5 MB body limit) with upload progress bar.
+- **Configurable TTL** (`5 min`, `17 min` default, `1 hour`, `24 hours`) + **Burn after reading** one-time retrieval.
+- **Anti-abuse protection:** SHA-256 Proof-of-Work on writes and 300-iteration Sloth VDF on reads (`src/lib/anti-abuse.ts`).
+
+## Local Development
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000). Without Redis/R2 environment variables, ClipBoard runs against an in-memory store automatically (images/files up to 2 MB inline).
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Where to Customize
+- **App name, TTL presets, size limits, PoW/VDF settings:** [`src/lib/config.ts`](src/lib/config.ts)
+- **Theme colors & typography tokens:** [`src/app/globals.css`](src/app/globals.css)
+- **UI panels:** [`src/components/SendPanel.tsx`](src/components/SendPanel.tsx), [`src/components/RetrievePanel.tsx`](src/components/RetrievePanel.tsx), [`src/components/BrandHeader.tsx`](src/components/BrandHeader.tsx)
+- **API & storage logic:** [`src/lib/r2.ts`](src/lib/r2.ts), [`src/lib/storage.ts`](src/lib/storage.ts), [`src/app/api/clips/presign/route.ts`](src/app/api/clips/presign/route.ts), [`src/app/api/clips/route.ts`](src/app/api/clips/route.ts), [`src/app/api/clips/[code]/route.ts`](src/app/api/clips/[code]/route.ts)
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Cloudflare R2 Setup (10 GB Free, up to 100 MB Files)
 
-## Learn More
+1. In Cloudflare Dashboard -> **R2 Object Storage**, create a bucket (e.g. `clipboard-files`).
+2. Under **Manage R2 API Tokens**, create an **Object Read & Write** API token scoped to that bucket, and add these 4 environment variables in **Vercel -> Project Settings -> Environment Variables** (or `.env.local` locally):
+   - `R2_ACCOUNT_ID`
+   - `R2_ACCESS_KEY_ID`
+   - `R2_SECRET_ACCESS_KEY`
+   - `R2_BUCKET_NAME`
+3. **Bucket CORS Policy** (R2 Bucket -> **Settings -> CORS Policy** — required so browsers can upload directly to R2):
+   ```json
+   [
+     {
+       "AllowedOrigins": [
+         "https://clip.yourdomain.com",
+         "http://localhost:3000"
+       ],
+       "AllowedMethods": ["GET", "PUT", "HEAD"],
+       "AllowedHeaders": ["Content-Type"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+4. **Automatic Expiration Lifecycle Rule** (R2 Bucket -> **Settings -> Object lifecycle rules**):
+   - Create a rule matching prefix `clips/` to **Delete uploaded objects after `1` day**. This automatically cleans up expired or burned objects with zero cron jobs.
 
-To learn more about Next.js, take a look at the following resources:
+## Deploy to Vercel & Attach Your Subdomain
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Push to GitHub and import the repository at [vercel.com/new](https://vercel.com/new) (or run `npx vercel login` then `npx vercel --prod`).
+2. In your Vercel Project Dashboard -> **Storage** -> **Create Database** -> **Upstash Redis** (connect to inject `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`).
+3. Add the 4 `R2_*` environment variables above, then **Redeploy** so the environment variables take effect.
+4. Go to **Settings -> Domains** (or `npx vercel domains add clip.yourdomain.com`) and create a `CNAME` DNS record for `clip` pointing to `cname.vercel-dns.com`.

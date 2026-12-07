@@ -1,0 +1,182 @@
+import crypto from "node:crypto";
+import { Redis } from "@upstash/redis";
+import { del, put } from "@vercel/blob";
+import { CLIPBOARD_CONFIG } from "./config";
+import { deleteR2Object, isR2Configured, sanitizeFileName } from "./r2";
+import type { FileBackend, StorageStatus, StoredClip } from "./types";
+
+export { sanitizeFileName };
+
+const globalForStore = globalThis as typeof globalThis & {
+  __clipboardMemoryStore?: Map<string, StoredClip>;
+};
+
+function getMemoryStore(): Map<string, StoredClip> {
+  if (!globalForStore.__clipboardMemoryStore) {
+    globalForStore.__clipboardMemoryStore = new Map<string, StoredClip>();
+  }
+  return globalForStore.__clipboardMemoryStore;
+}
+
+function getRedisCredentials(): { url: string; token: string } | null {
+  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+  if (url && token) {
+    return { url, token };
+  }
+  return null;
+}
+
+let cachedRedisClient: Redis | null | undefined;
+
+function getRedisClient(): Redis | null {
+  if (cachedRedisClient !== undefined) {
+    return cachedRedisClient;
+  }
+  const creds = getRedisCredentials();
+  cachedRedisClient = creds ? new Redis({ url: creds.url, token: creds.token }) : null;
+  return cachedRedisClient;
+}
+
+export function getStorageStatus(): StorageStatus {
+  const hasRedis = getRedisCredentials() !== null;
+  const r2Enabled = isR2Configured();
+  const blobEnabled = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+
+  let fileBackend: FileBackend = "inline";
+  let maxImageBytes: number = CLIPBOARD_CONFIG.limits.maxInlineRedisBytes;
+  let maxFileBytes: number = CLIPBOARD_CONFIG.limits.maxInlineRedisBytes;
+
+  if (r2Enabled) {
+    fileBackend = "r2";
+    maxImageBytes = CLIPBOARD_CONFIG.limits.maxR2ImageBytes;
+    maxFileBytes = CLIPBOARD_CONFIG.limits.maxR2FileBytes;
+  } else if (blobEnabled) {
+    fileBackend = "blob";
+    maxImageBytes = CLIPBOARD_CONFIG.limits.maxImageBytes;
+    maxFileBytes = CLIPBOARD_CONFIG.limits.maxFileBytes;
+  }
+
+  return {
+    driver: hasRedis ? "upstash-redis" : "memory",
+    fileBackend,
+    blobEnabled,
+    r2Enabled,
+    maxImageBytes,
+    maxFileBytes,
+  };
+}
+
+function clipRedisKey(code: string): string {
+  return `clip:${code}`;
+}
+
+function pruneExpiredMemoryClips(store: Map<string, StoredClip>): void {
+  const now = Date.now();
+  for (const [key, item] of store.entries()) {
+    if (item.expiresAt <= now) {
+      store.delete(key);
+    }
+  }
+}
+
+async function clipExists(code: string): Promise<boolean> {
+  const redis = getRedisClient();
+  if (redis) {
+    const existing = await redis.exists(clipRedisKey(code));
+    return existing > 0;
+  }
+  const store = getMemoryStore();
+  pruneExpiredMemoryClips(store);
+  return store.has(code);
+}
+
+export async function generateUniqueCode(): Promise<string> {
+  const min = 10 ** (CLIPBOARD_CONFIG.codeLength - 1);
+  const max = 10 ** CLIPBOARD_CONFIG.codeLength;
+
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const code = crypto.randomInt(min, max).toString();
+    if (!(await clipExists(code))) {
+      return code;
+    }
+  }
+  throw new Error("Unable to allocate a unique 6-digit code. Please retry.");
+}
+
+export async function uploadBlobPayload(
+  code: string,
+  fileName: string,
+  mimeType: string,
+  bytes: Uint8Array
+): Promise<string> {
+  const safeName = sanitizeFileName(fileName);
+  const blob = await put(`clips/${code}/${safeName}`, Buffer.from(bytes), {
+    access: "public",
+    contentType: mimeType || "application/octet-stream",
+    addRandomSuffix: true,
+  });
+  return blob.url;
+}
+
+export async function saveClip(clip: StoredClip, ttlSeconds: number): Promise<void> {
+  const redis = getRedisClient();
+  if (redis) {
+    await redis.set(clipRedisKey(clip.code), clip, { ex: ttlSeconds });
+    return;
+  }
+  const store = getMemoryStore();
+  pruneExpiredMemoryClips(store);
+  store.set(clip.code, clip);
+}
+
+export async function getClip(code: string): Promise<StoredClip | null> {
+  const redis = getRedisClient();
+  if (redis) {
+    const clip = await redis.get<StoredClip>(clipRedisKey(code));
+    if (!clip) return null;
+    if (clip.expiresAt <= Date.now()) {
+      await redis.del(clipRedisKey(code));
+      return null;
+    }
+    return clip;
+  }
+
+  const store = getMemoryStore();
+  pruneExpiredMemoryClips(store);
+  const clip = store.get(code) ?? null;
+  if (!clip) return null;
+  if (clip.expiresAt <= Date.now()) {
+    store.delete(code);
+    return null;
+  }
+  return clip;
+}
+
+export async function deleteClip(
+  clip: StoredClip,
+  options?: { preserveR2Object?: boolean }
+): Promise<void> {
+  const redis = getRedisClient();
+  if (redis) {
+    await redis.del(clipRedisKey(clip.code));
+  } else {
+    getMemoryStore().delete(clip.code);
+  }
+
+  if (clip.blobUrl && process.env.BLOB_READ_WRITE_TOKEN) {
+    try {
+      await del(clip.blobUrl);
+    } catch {
+      // Best-effort cleanup for burned blobs
+    }
+  }
+
+  if (clip.r2Key && !options?.preserveR2Object && isR2Configured()) {
+    try {
+      await deleteR2Object(clip.r2Key);
+    } catch {
+      // Best-effort cleanup; R2 lifecycle rule also purges expired objects
+    }
+  }
+}
