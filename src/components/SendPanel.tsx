@@ -2,6 +2,7 @@
 
 /* eslint-disable @next/next/no-img-element */
 
+import { upload as uploadToVercelBlob } from "@vercel/blob/client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Check,
@@ -84,6 +85,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
   const [burnAfterRead, setBurnAfterRead] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadLabel, setUploadLabel] = useState("Uploading...");
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreateClipResponse | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
@@ -222,6 +224,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
       const mime = fileToSend.type || "application/octet-stream";
 
       if (storage?.fileBackend === "r2") {
+        setUploadLabel("Uploading directly to R2...");
         setUploadProgress(0);
         const presignPow = CLIPBOARD_CONFIG.antiAbuse.enablePow
           ? await solvePow(
@@ -267,6 +270,70 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
             kind: "r2-complete",
             clipKind: kind,
             r2Key: presignData.r2Key,
+            fileName: fileToSend.name,
+            mimeType: mime,
+            sizeBytes: fileToSend.size,
+            ttlSeconds,
+            burnAfterRead,
+            pow: completePow,
+          }),
+        });
+        const data = await completeRes.json();
+        if (!completeRes.ok) {
+          throw new Error(data.error || "Failed to register uploaded file.");
+        }
+        setCreated(data as CreateClipResponse);
+        setSelectedFile(null);
+        onSuccessCode?.(data.code);
+        return;
+      }
+
+      if (storage?.fileBackend === "blob") {
+        setUploadLabel("Uploading directly to Vercel Blob...");
+        setUploadProgress(0);
+        const blobPow = CLIPBOARD_CONFIG.antiAbuse.enablePow
+          ? await solvePow(
+              await computeSha256Hex(
+                `${kind}:${fileToSend.name}:${fileToSend.size}:${mime}`
+              )
+            )
+          : undefined;
+
+        const safeName =
+          (fileToSend.name.split(/[/\\]/).pop() || "file")
+            .replace(/[^a-zA-Z0-9._-]/g, "_")
+            .slice(0, 120) || "file";
+
+        const blob = await uploadToVercelBlob(`clips/u/${safeName}`, fileToSend, {
+          access: "public",
+          handleUploadUrl: "/api/clips/blob",
+          contentType: mime,
+          multipart: fileToSend.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
+          clientPayload: JSON.stringify({
+            kind,
+            fileName: fileToSend.name,
+            mimeType: mime,
+            sizeBytes: fileToSend.size,
+            pow: blobPow,
+          }),
+          onUploadProgress: ({ percentage }) => {
+            setUploadProgress(Math.min(100, Math.round(percentage)));
+          },
+        });
+
+        const completePow = CLIPBOARD_CONFIG.antiAbuse.enablePow
+          ? await solvePow(
+              await computeSha256Hex(`blob:${blob.url}:${fileToSend.size}`)
+            )
+          : undefined;
+
+        const completeRes = await fetch("/api/clips", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: "blob-complete",
+            clipKind: kind,
+            blobUrl: blob.url,
             fileName: fileToSend.name,
             mimeType: mime,
             sizeBytes: fileToSend.size,
@@ -660,7 +727,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
       {submitting && uploadProgress !== null && (
         <div className="mt-4 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-ink-muted tabular-nums">
-            <span>Uploading directly to R2...</span>
+            <span>{uploadLabel}</span>
             <span>{uploadProgress}%</span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">

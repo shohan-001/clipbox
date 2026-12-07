@@ -26,6 +26,8 @@ export interface StoredClip {
   content?: string;
   /** Public Vercel Blob URL when BLOB_READ_WRITE_TOKEN is configured for image/file clips. */
   blobUrl?: string;
+  /** Vercel Blob forced-attachment download URL. */
+  blobDownloadUrl?: string;
   /** Object key in Cloudflare R2 when R2_* env vars are configured. */
   r2Key?: string;
   mimeType: string;

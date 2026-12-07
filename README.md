@@ -5,7 +5,9 @@ Clean-room cross-device online clipboard built with **Next.js (App Router + Type
 ## Features
 - **Send & Retrieve with 6-digit codes** (`100000`–`999999`) or direct shareable URLs (`/<code >`).
 - **Text, Image, and File support** including `Ctrl+V` image paste and `navigator.clipboard.read()` ("Send Clipboard").
-- **Direct-to-R2 presigned uploads** (up to **25 MB** images / **100 MB** files, bypassing Vercel's 4.5 MB body limit) with upload progress bar.
+- **Direct-to-storage multipart uploads** (bypassing Vercel's 4.5 MB limit):
+  - **Vercel Blob:** up to **50 MB** images / **500 MB** files (auto-expires after 1 day via `ttlDays: 1`)
+  - **Cloudflare R2:** up to **25 MB** images / **100 MB** files (configurable in [`src/lib/config.ts`](src/lib/config.ts))
 - **Configurable TTL** (`5 min`, `17 min` default, `1 hour`, `24 hours`) + **Burn after reading** one-time retrieval.
 - **Anti-abuse protection:** SHA-256 Proof-of-Work on writes and 300-iteration Sloth VDF on reads (`src/lib/anti-abuse.ts`).
 
@@ -22,7 +24,7 @@ Open [http://localhost:3000](http://localhost:3000). Without Redis/R2 environmen
 - **App name, TTL presets, size limits, PoW/VDF settings:** [`src/lib/config.ts`](src/lib/config.ts)
 - **Theme colors & typography tokens:** [`src/app/globals.css`](src/app/globals.css)
 - **UI panels:** [`src/components/SendPanel.tsx`](src/components/SendPanel.tsx), [`src/components/RetrievePanel.tsx`](src/components/RetrievePanel.tsx), [`src/components/BrandHeader.tsx`](src/components/BrandHeader.tsx)
-- **API & storage logic:** [`src/lib/r2.ts`](src/lib/r2.ts), [`src/lib/storage.ts`](src/lib/storage.ts), [`src/app/api/clips/presign/route.ts`](src/app/api/clips/presign/route.ts), [`src/app/api/clips/route.ts`](src/app/api/clips/route.ts), [`src/app/api/clips/[code]/route.ts`](src/app/api/clips/[code]/route.ts)
+- **API & storage logic:** [`src/lib/r2.ts`](src/lib/r2.ts), [`src/lib/storage.ts`](src/lib/storage.ts), [`src/app/api/clips/blob/route.ts`](src/app/api/clips/blob/route.ts), [`src/app/api/clips/presign/route.ts`](src/app/api/clips/presign/route.ts), [`src/app/api/clips/route.ts`](src/app/api/clips/route.ts), [`src/app/api/clips/[code]/route.ts`](src/app/api/clips/[code]/route.ts)
 
 ## Cloudflare R2 Setup (10 GB Free, up to 100 MB Files)
 

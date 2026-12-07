@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { Redis } from "@upstash/redis";
-import { del, put } from "@vercel/blob";
+import { BlobNotFoundError, del, head, put } from "@vercel/blob";
 import { CLIPBOARD_CONFIG } from "./config";
 import { deleteR2Object, isR2Configured, sanitizeFileName } from "./r2";
 import type { FileBackend, StorageStatus, StoredClip } from "./types";
@@ -104,6 +104,21 @@ export async function generateUniqueCode(): Promise<string> {
   throw new Error("Unable to allocate a unique 6-digit code. Please retry.");
 }
 
+export async function headBlobPayload(blobUrl: string) {
+  try {
+    return await head(blobUrl);
+  } catch (err) {
+    if (err instanceof BlobNotFoundError) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function deleteBlobPayload(blobUrl: string): Promise<void> {
+  await del(blobUrl);
+}
+
 export async function uploadBlobPayload(
   code: string,
   fileName: string,
@@ -155,7 +170,7 @@ export async function getClip(code: string): Promise<StoredClip | null> {
 
 export async function deleteClip(
   clip: StoredClip,
-  options?: { preserveR2Object?: boolean }
+  options?: { preserveR2Object?: boolean; preserveBlobObject?: boolean }
 ): Promise<void> {
   const redis = getRedisClient();
   if (redis) {
@@ -164,7 +179,11 @@ export async function deleteClip(
     getMemoryStore().delete(clip.code);
   }
 
-  if (clip.blobUrl && process.env.BLOB_READ_WRITE_TOKEN) {
+  if (
+    clip.blobUrl &&
+    !options?.preserveBlobObject &&
+    process.env.BLOB_READ_WRITE_TOKEN
+  ) {
     try {
       await del(clip.blobUrl);
     } catch {

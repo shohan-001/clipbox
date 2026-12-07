@@ -12,8 +12,10 @@ import {
   isValidR2UploadKey,
 } from "@/lib/r2";
 import {
+  deleteBlobPayload,
   generateUniqueCode,
   getStorageStatus,
+  headBlobPayload,
   sanitizeFileName,
   saveClip,
   uploadBlobPayload,
@@ -52,6 +54,9 @@ export async function POST(request: Request) {
     let fileName: string | undefined;
     let r2Key: string | undefined;
     let r2SizeBytes: number | undefined;
+    let blobUrl: string | undefined;
+    let blobDownloadUrl: string | undefined;
+    let blobSizeBytes: number | undefined;
 
     if (contentType.includes("multipart/form-data")) {
       const formData = await request.formData();
@@ -118,6 +123,7 @@ export async function POST(request: Request) {
         text?: string;
         clipKind?: string;
         r2Key?: string;
+        blobUrl?: string;
         fileName?: string;
         mimeType?: string;
         sizeBytes?: number;
@@ -210,6 +216,92 @@ export async function POST(request: Request) {
         }
 
         r2SizeBytes = head.contentLength;
+      } else if (body.kind === "blob-complete") {
+        if (!process.env.BLOB_READ_WRITE_TOKEN) {
+          return NextResponse.json(
+            { error: "Vercel Blob is not configured on this deployment." },
+            { status: 501 }
+          );
+        }
+
+        if (body.clipKind !== "image" && body.clipKind !== "file") {
+          return NextResponse.json({ error: "Invalid Blob clip kind." }, { status: 400 });
+        }
+
+        if (
+          typeof body.blobUrl !== "string" ||
+          !body.blobUrl.startsWith("https://")
+        ) {
+          return NextResponse.json({ error: "Invalid Blob URL." }, { status: 400 });
+        }
+
+        const reportedSize =
+          typeof body.sizeBytes === "number" ? body.sizeBytes : Number(body.sizeBytes);
+        if (!Number.isFinite(reportedSize) || reportedSize <= 0) {
+          return NextResponse.json({ error: "Invalid file size." }, { status: 400 });
+        }
+
+        kind = body.clipKind;
+        ttlSeconds = clampTtl(body.ttlSeconds);
+        burnAfterRead = Boolean(body.burnAfterRead);
+        pow = body.pow ?? null;
+        fileName = sanitizeFileName(
+          typeof body.fileName === "string" ? body.fileName : "file"
+        );
+        mimeType =
+          typeof body.mimeType === "string" && body.mimeType.trim()
+            ? body.mimeType.trim()
+            : "application/octet-stream";
+
+        if (kind === "image" && !mimeType.startsWith("image/")) {
+          return NextResponse.json(
+            { error: "Uploaded file is not a valid image." },
+            { status: 400 }
+          );
+        }
+
+        if (CLIPBOARD_CONFIG.antiAbuse.enablePow) {
+          const payloadHash = await computeSha256Hex(
+            `blob:${body.blobUrl}:${reportedSize}`
+          );
+          if (
+            !pow ||
+            !(await verifyPow(payloadHash, pow.nonce, pow.timestamp, pow.hash))
+          ) {
+            return NextResponse.json(
+              { error: "Invalid or expired proof-of-work token." },
+              { status: 403 }
+            );
+          }
+        }
+
+        const meta = await headBlobPayload(body.blobUrl);
+        if (!meta || !meta.pathname.startsWith("clips/u/")) {
+          return NextResponse.json(
+            { error: "Uploaded file was not found in Vercel Blob." },
+            { status: 400 }
+          );
+        }
+
+        const maxAllowed =
+          kind === "image"
+            ? CLIPBOARD_CONFIG.limits.maxImageBytes
+            : CLIPBOARD_CONFIG.limits.maxFileBytes;
+        if (meta.size <= 0 || meta.size > maxAllowed) {
+          await deleteBlobPayload(meta.url).catch(() => {});
+          return NextResponse.json(
+            {
+              error: `Uploaded file exceeds the ${Math.round(
+                maxAllowed / (1024 * 1024)
+              )} MB Blob limit.`,
+            },
+            { status: 413 }
+          );
+        }
+
+        blobUrl = meta.url;
+        blobDownloadUrl = meta.downloadUrl;
+        blobSizeBytes = meta.size;
       } else if (body.kind === "text") {
         textContent = typeof body.text === "string" ? body.text : "";
         if (!textContent.trim()) {
@@ -237,7 +329,7 @@ export async function POST(request: Request) {
       }
     }
 
-    if (!r2Key) {
+    if (!r2Key && !blobUrl) {
       const payloadHash =
         kind === "text"
           ? await computeSha256Hex(textContent)
@@ -281,6 +373,19 @@ export async function POST(request: Request) {
         mimeType,
         fileName,
         sizeBytes: r2SizeBytes!,
+        createdAt: now,
+        expiresAt,
+        burnAfterRead,
+      };
+    } else if (blobUrl) {
+      clip = {
+        code,
+        kind,
+        blobUrl,
+        blobDownloadUrl,
+        mimeType,
+        fileName,
+        sizeBytes: blobSizeBytes!,
         createdAt: now,
         expiresAt,
         burnAfterRead,

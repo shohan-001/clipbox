@@ -22,11 +22,16 @@ export const CLIPBOARD_CONFIG = {
   ] satisfies TtlOption[],
   limits: {
     maxTextBytes: 512 * 1024, // 512 KB
-    maxImageBytes: 3 * 1024 * 1024, // 3 MB (Vercel Blob / server-proxied limit)
-    maxFileBytes: 4 * 1024 * 1024, // 4 MB (within Vercel 4.5 MB serverless request limit)
+    maxImageBytes: 50 * 1024 * 1024, // 50 MB (direct client upload to Vercel Blob)
+    maxFileBytes: 500 * 1024 * 1024, // 500 MB (direct multipart upload to Vercel Blob; fits 1 GB Hobby quota)
     maxInlineRedisBytes: 2 * 1024 * 1024, // Max raw binary size stored inline when Blob & R2 are disabled
     maxR2ImageBytes: 25 * 1024 * 1024, // 25 MB (direct presigned upload to Cloudflare R2)
     maxR2FileBytes: 100 * 1024 * 1024, // 100 MB (direct presigned upload to Cloudflare R2)
+  },
+  blob: {
+    clientTokenTtlMs: 10 * 60 * 1000, // 10 minutes to complete client upload
+    ttlDays: 1, // Auto-expire Vercel Blob objects after 1 day
+    multipartThresholdBytes: 4 * 1024 * 1024, // Use multipart chunking above 4 MB
   },
   r2: {
     presignUploadTtlSeconds: 300,

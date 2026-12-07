@@ -78,10 +78,19 @@ export async function GET(
       forceAttachment,
       urlTtl
     );
+  } else if (clip.blobUrl) {
+    const forceAttachment =
+      clip.kind === "file" || clip.mimeType === "image/svg+xml";
+    downloadUrl = forceAttachment
+      ? clip.blobDownloadUrl || clip.blobUrl
+      : clip.blobUrl;
   }
 
   if (clip.burnAfterRead) {
-    await deleteClip(clip, { preserveR2Object: Boolean(clip.r2Key) });
+    await deleteClip(clip, {
+      preserveR2Object: Boolean(clip.r2Key),
+      preserveBlobObject: Boolean(clip.blobUrl),
+    });
   }
 
   const wantsDownload = request.nextUrl.searchParams.get("download") === "1";
