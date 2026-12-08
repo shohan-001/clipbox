@@ -15,6 +15,7 @@ import {
   ArrowRight,
   Check,
   ClipboardPaste,
+  CloudUpload,
   Copy,
   Download,
   FileText,
@@ -25,12 +26,12 @@ import {
   LockOpen,
   LogOut,
   Radio,
+  RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
   Users,
   Wifi,
-  X,
 } from "lucide-react";
 import { computeSha256Hex, solvePow } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
@@ -45,8 +46,7 @@ import {
   decodeBinaryChunk,
   detectDeviceName,
   encodeBinaryChunk,
-  fetchIceServers,
-  gatherIceSdp,
+  fetchIceConfig,
   LIVE_CHUNK_SIZE,
   sendChannelWithBackpressure,
   type ConnectedPeer,
@@ -56,6 +56,9 @@ import {
 } from "@/lib/webrtc";
 
 const MAX_INLINE_RELAY_IMAGE_BYTES = 120 * 1024; // 120 KB fits cleanly inside 220 KB encrypted relay limit
+const PROGRESS_THROTTLE_MS = 200;
+const P2P_CONNECT_FALLBACK_MS = 12_000;
+const CANDIDATE_BATCH_MS = 150;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -80,19 +83,44 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-interface HostPeerRecord {
+interface MeshPeerRecord {
   peerId: string;
   deviceName: string;
-  pc: RTCPeerConnection;
+  isHost: boolean;
+  lastSeen: number;
+}
+
+interface MeshSignalRecord {
+  id: string;
+  from: string;
+  fromName: string;
+  to: string;
+  kind: "offer" | "answer" | "candidates";
+  sdp?: string;
+  candidates?: RTCIceCandidateInit[];
+  createdAt: number;
+}
+
+interface MeshPeerConn {
+  peerId: string;
+  deviceName: string;
+  isHost: boolean;
+  pc: RTCPeerConnection | null;
   channel: RTCDataChannel | null;
-  state: string;
+  transport: "connecting" | "p2p" | "relay";
+  pendingRemoteCandidates: RTCIceCandidateInit[];
+  remoteDescSet: boolean;
+  fallbackTimer: number | null;
+  candidateQueue: RTCIceCandidateInit[];
+  candidateFlushTimer: number | null;
 }
 
 interface IncomingTransfer {
   meta: Extract<LiveWireMessage, { type: "file-start" }>;
-  chunks: Uint8Array[];
+  chunks: ArrayBuffer[];
   receivedBytes: number;
   startTime: number;
+  lastUiUpdate: number;
 }
 
 interface RelayWireRecord {
@@ -138,7 +166,6 @@ export function LivePanel({
   const deviceName = customName ?? detectedName;
 
   const [phase, setPhase] = useState<"idle" | "host" | "joining" | "guest">("idle");
-  const [transportMode, setTransportMode] = useState<"p2p" | "relay">("p2p");
   const [joinStatus, setJoinStatus] = useState("Connecting...");
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [roomCode, setRoomCode] = useState("");
@@ -148,6 +175,7 @@ export function LivePanel({
   const [peers, setPeers] = useState<ConnectedPeer[]>([]);
   const [feed, setFeed] = useState<LiveFeedItem[]>([]);
   const [composerText, setComposerText] = useState("");
+  const [turnEnabled, setTurnEnabled] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedItemId, setCopiedItemId] = useState<string | null>(null);
@@ -155,22 +183,22 @@ export function LivePanel({
   const selfIdRef = useRef<string>(createClientId());
   const hostTokenRef = useRef<string>("");
   const roomKeyRef = useRef<CryptoKey | null>(null);
-  const hostPeersRef = useRef<Map<string, HostPeerRecord>>(new Map());
-  const relayPeersRef = useRef<Array<{ peerId: string; deviceName: string }>>([]);
-  const guestPcRef = useRef<RTCPeerConnection | null>(null);
-  const guestChannelRef = useRef<RTCDataChannel | null>(null);
+  const meshPeersRef = useRef<Map<string, MeshPeerConn>>(new Map());
+  const iceConfigRef = useRef<{
+    iceServers: RTCIceServer[];
+    turnEnabled: boolean;
+  } | null>(null);
   const incomingRef = useRef<Map<string, IncomingTransfer>>(new Map());
+  const localFilesRef = useRef<Map<string, File>>(new Map());
   const channelQueuesRef = useRef<Map<RTCDataChannel, Promise<void>>>(new Map());
   const objectUrlsRef = useRef<string[]>([]);
   const pollTimerRef = useRef<number | null>(null);
-  const guestPollStopRef = useRef<boolean>(false);
   const didAutoJoinRef = useRef<boolean>(false);
   const lastSeqRef = useRef<number>(0);
   const seenIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const phaseRef = useRef(phase);
-  const transportModeRef = useRef(transportMode);
   const deviceNameRef = useRef(deviceName);
   const roomCodeRef = useRef(roomCode);
   const roomLockedRef = useRef(roomLocked);
@@ -178,10 +206,6 @@ export function LivePanel({
   useEffect(() => {
     phaseRef.current = phase;
   }, [phase]);
-
-  useEffect(() => {
-    transportModeRef.current = transportMode;
-  }, [transportMode]);
 
   useEffect(() => {
     deviceNameRef.current = deviceName;
@@ -200,39 +224,50 @@ export function LivePanel({
     return url;
   };
 
+  const closeMeshConnection = useCallback((conn: MeshPeerConn) => {
+    if (conn.fallbackTimer !== null) {
+      window.clearTimeout(conn.fallbackTimer);
+      conn.fallbackTimer = null;
+    }
+    if (conn.candidateFlushTimer !== null) {
+      window.clearTimeout(conn.candidateFlushTimer);
+      conn.candidateFlushTimer = null;
+    }
+    if (conn.channel) {
+      channelQueuesRef.current.delete(conn.channel);
+      try {
+        conn.channel.close();
+      } catch {}
+      conn.channel = null;
+    }
+    if (conn.pc) {
+      try {
+        conn.pc.close();
+      } catch {}
+      conn.pc = null;
+    }
+    conn.pendingRemoteCandidates = [];
+    conn.candidateQueue = [];
+    conn.remoteDescSet = false;
+  }, []);
+
   const cleanupAllConnections = useCallback(() => {
     if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    guestPollStopRef.current = true;
 
-    for (const rec of hostPeersRef.current.values()) {
-      try {
-        rec.channel?.close();
-      } catch {}
-      try {
-        rec.pc.close();
-      } catch {}
+    for (const conn of meshPeersRef.current.values()) {
+      closeMeshConnection(conn);
     }
-    hostPeersRef.current.clear();
-    relayPeersRef.current = [];
-
-    try {
-      guestChannelRef.current?.close();
-    } catch {}
-    guestChannelRef.current = null;
-    try {
-      guestPcRef.current?.close();
-    } catch {}
-    guestPcRef.current = null;
-
+    meshPeersRef.current.clear();
     incomingRef.current.clear();
+    localFilesRef.current.clear();
     channelQueuesRef.current.clear();
     lastSeqRef.current = 0;
     seenIdsRef.current.clear();
     setPeers([]);
-  }, []);
+  }, [closeMeshConnection]);
 
   useEffect(() => {
     return () => {
@@ -244,73 +279,36 @@ export function LivePanel({
     };
   }, [cleanupAllConnections]);
 
-  const syncHostPeerList = useCallback(() => {
+  const syncPeerListUi = useCallback(() => {
     const list: ConnectedPeer[] = [];
-    const wirePeers: Array<{
-      peerId: string;
-      deviceName: string;
-      transport?: "p2p" | "relay";
-    }> = [
-      {
-        peerId: selfIdRef.current,
-        deviceName: `${deviceNameRef.current} (Host)`,
-        transport: "p2p",
-      },
-    ];
-
-    for (const rec of hostPeersRef.current.values()) {
-      const open = rec.channel?.readyState === "open";
-      const state = open ? "connected" : rec.pc.connectionState || "connecting";
-      if (open || state === "connecting" || state === "new") {
-        list.push({
-          peerId: rec.peerId,
-          deviceName: rec.deviceName,
-          state,
-          transport: "p2p",
-        });
-      }
+    for (const conn of meshPeersRef.current.values()) {
+      const open = conn.channel?.readyState === "open";
+      const label = conn.isHost ? `${conn.deviceName} (Host)` : conn.deviceName;
       if (open) {
-        wirePeers.push({
-          peerId: rec.peerId,
-          deviceName: rec.deviceName,
+        conn.transport = "p2p";
+        list.push({
+          peerId: conn.peerId,
+          deviceName: label,
+          state: "connected",
           transport: "p2p",
         });
-      }
-    }
-
-    for (const rp of relayPeersRef.current) {
-      if (
-        rp.peerId !== selfIdRef.current &&
-        !list.some((item) => item.peerId === rp.peerId)
-      ) {
+      } else if (conn.transport === "relay") {
         list.push({
-          peerId: rp.peerId,
-          deviceName: rp.deviceName,
+          peerId: conn.peerId,
+          deviceName: label,
           state: "connected",
           transport: "relay",
         });
-        wirePeers.push({
-          peerId: rp.peerId,
-          deviceName: rp.deviceName,
-          transport: "relay",
+      } else {
+        list.push({
+          peerId: conn.peerId,
+          deviceName: label,
+          state: "connecting",
+          transport: "p2p",
         });
       }
     }
-
     setPeers(list);
-
-    const payload = JSON.stringify({
-      type: "peers",
-      peers: wirePeers,
-    } satisfies LiveWireMessage);
-
-    for (const rec of hostPeersRef.current.values()) {
-      if (rec.channel?.readyState === "open") {
-        try {
-          rec.channel.send(payload);
-        } catch {}
-      }
-    }
   }, []);
 
   const enqueueChannelSend = useCallback(
@@ -325,26 +323,64 @@ export function LivePanel({
     []
   );
 
-  const broadcastFromHost = useCallback(
-    async (data: string | ArrayBuffer, excludePeerId?: string) => {
-      const targets = Array.from(hostPeersRef.current.values()).filter(
-        (p) => p.peerId !== excludePeerId && p.channel?.readyState === "open"
-      );
-      await Promise.all(
-        targets.map((target) =>
-          enqueueChannelSend(target.channel!, data).catch(() => {})
-        )
-      );
+  const postMeshSignal = useCallback(
+    async (
+      room: string,
+      toPeerId: string,
+      kind: "offer" | "answer" | "candidates",
+      extra: { sdp?: string; candidates?: RTCIceCandidateInit[] }
+    ) => {
+      await fetch(`/api/live/${room}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "mesh-signal",
+          peerId: selfIdRef.current,
+          deviceName: deviceNameRef.current,
+          hostToken: phaseRef.current === "host" ? hostTokenRef.current : undefined,
+          to: toPeerId,
+          kind,
+          ...extra,
+        }),
+      });
     },
-    [enqueueChannelSend]
+    []
   );
+
+  const flushLocalCandidates = useCallback(
+    (conn: MeshPeerConn) => {
+      if (conn.candidateFlushTimer !== null) {
+        window.clearTimeout(conn.candidateFlushTimer);
+        conn.candidateFlushTimer = null;
+      }
+      if (!conn.candidateQueue.length || !roomCodeRef.current) return;
+      const batch = conn.candidateQueue.splice(0, 32);
+      void postMeshSignal(roomCodeRef.current, conn.peerId, "candidates", {
+        candidates: batch,
+      }).catch(() => {});
+      if (conn.candidateQueue.length > 0) {
+        conn.candidateFlushTimer = window.setTimeout(
+          () => flushLocalCandidates(conn),
+          CANDIDATE_BATCH_MS
+        );
+      }
+    },
+    [postMeshSignal]
+  );
+
+  const getIceConfig = useCallback(async () => {
+    if (iceConfigRef.current) return iceConfigRef.current;
+    const cfg = await fetchIceConfig();
+    iceConfigRef.current = cfg;
+    setTurnEnabled(cfg.turnEnabled);
+    return cfg;
+  }, []);
 
   const postEncryptedRelay = useCallback(
     async (
       id: string,
       payload: RelayPlainPayload,
-      timestamp: number,
-      overrideSender?: { id: string; name: string }
+      timestamp: number
     ): Promise<void> => {
       const key = roomKeyRef.current;
       const room = roomCodeRef.current;
@@ -356,10 +392,9 @@ export function LivePanel({
         body: JSON.stringify({
           action: "relay-send",
           peerId: selfIdRef.current,
-          senderId: overrideSender?.id,
           hostToken: phaseRef.current === "host" ? hostTokenRef.current : undefined,
           id,
-          senderName: overrideSender?.name ?? deviceNameRef.current,
+          senderName: deviceNameRef.current,
           iv,
           ciphertext,
           timestamp,
@@ -436,29 +471,30 @@ export function LivePanel({
     [storage?.blobAccess]
   );
 
-  const processRelayMessages = useCallback(
-    async (messages: RelayWireRecord[]) => {
-      const key = roomKeyRef.current;
-      if (!key || !messages.length) return;
+  const processRelayMessages = useCallback(async (messages: RelayWireRecord[]) => {
+    const key = roomKeyRef.current;
+    if (!key || !messages.length) return;
 
-      for (const msg of messages) {
-        if (msg.seq > lastSeqRef.current) {
-          lastSeqRef.current = msg.seq;
-        }
-        if (seenIdsRef.current.has(msg.id) || msg.senderId === selfIdRef.current) {
-          continue;
-        }
-        seenIdsRef.current.add(msg.id);
+    for (const msg of messages) {
+      if (msg.seq > lastSeqRef.current) {
+        lastSeqRef.current = msg.seq;
+      }
+      if (seenIdsRef.current.has(msg.id) || msg.senderId === selfIdRef.current) {
+        continue;
+      }
+      seenIdsRef.current.add(msg.id);
 
-        const plain = await decryptRelayPayload<RelayPlainPayload>(
-          key,
-          msg.iv,
-          msg.ciphertext
-        );
-        if (!plain) continue;
+      const plain = await decryptRelayPayload<RelayPlainPayload>(
+        key,
+        msg.iv,
+        msg.ciphertext
+      );
+      if (!plain) continue;
 
-        if (plain.kind === "text" && plain.text) {
-          setFeed((prev) => [
+      if (plain.kind === "text" && plain.text) {
+        setFeed((prev) => {
+          if (prev.some((item) => item.id === msg.id)) return prev;
+          return [
             {
               id: msg.id,
               kind: "text",
@@ -470,169 +506,94 @@ export function LivePanel({
               status: "complete",
             },
             ...prev,
-          ]);
-          if (phaseRef.current === "host") {
-            void broadcastFromHost(
-              JSON.stringify({
-                type: "text",
-                id: msg.id,
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                text: plain.text,
-                timestamp: msg.timestamp,
-              } satisfies LiveWireMessage)
-            );
-          }
-        } else if (plain.kind === "file-status") {
-          const targetId = plain.transferId || msg.id;
-          const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
-            ? "image"
-            : "file";
-          const nextStatus = plain.status || "transferring";
-          setFeed((prev) => {
-            const idx = prev.findIndex((item) => item.id === targetId);
-            if (idx >= 0) {
-              const existing = prev[idx];
-              if (existing.status === "complete") return prev;
-              const updated = [...prev];
-              updated[idx] = {
-                ...existing,
-                status: nextStatus,
-                note: plain.note,
-                progress: nextStatus === "failed" ? 0 : existing.progress ?? 35,
-              };
-              return updated;
+          ];
+        });
+      } else if (plain.kind === "image" && (plain.dataUrl || plain.url)) {
+        const targetId = plain.transferId || msg.id;
+        seenIdsRef.current.add(targetId);
+        setFeed((prev) => {
+          const idx = prev.findIndex((item) => item.id === targetId);
+          if (idx >= 0) {
+            if (prev[idx].status === "complete" && (prev[idx].objectUrl || prev[idx].remoteUrl)) {
+              return prev;
             }
-            return [
-              {
-                id: targetId,
-                kind: itemKind,
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                isSelf: false,
-                timestamp: msg.timestamp,
-                fileName: plain.fileName || "shared-file",
-                mimeType: plain.mimeType || "application/octet-stream",
-                sizeBytes: plain.sizeBytes || 0,
-                progress: nextStatus === "failed" ? 0 : 35,
-                status: nextStatus,
-                note: plain.note,
-              },
-              ...prev,
-            ];
-          });
-        } else if (plain.kind === "image" && (plain.dataUrl || plain.url)) {
-          const targetId = plain.transferId || msg.id;
-          setFeed((prev) => {
-            const idx = prev.findIndex((item) => item.id === targetId);
-            if (idx >= 0) {
-              const updated = [...prev];
-              updated[idx] = {
-                ...updated[idx],
-                objectUrl: plain.dataUrl,
-                remoteUrl: plain.url,
-                progress: 100,
-                status: "complete",
-                note: undefined,
-              };
-              return updated;
-            }
-            return [
-              {
-                id: targetId,
-                kind: "image",
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                isSelf: false,
-                timestamp: msg.timestamp,
-                fileName: plain.fileName || "shared-image.png",
-                mimeType: plain.mimeType || "image/png",
-                sizeBytes: plain.sizeBytes || 0,
-                objectUrl: plain.dataUrl,
-                remoteUrl: plain.url,
-                progress: 100,
-                status: "complete",
-              },
-              ...prev,
-            ];
-          });
-          if (phaseRef.current === "host") {
-            void broadcastFromHost(
-              JSON.stringify({
-                type: "file-link",
-                id: targetId,
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                kind: "image",
-                dataUrl: plain.dataUrl,
-                url: plain.url,
-                fileName: plain.fileName || "shared-image.png",
-                mimeType: plain.mimeType || "image/png",
-                sizeBytes: plain.sizeBytes || 0,
-                timestamp: msg.timestamp,
-              } satisfies LiveWireMessage)
-            );
+            const updated = [...prev];
+            updated[idx] = {
+              ...updated[idx],
+              objectUrl: plain.dataUrl ?? updated[idx].objectUrl,
+              remoteUrl: plain.url ?? updated[idx].remoteUrl,
+              progress: 100,
+              status: "complete",
+              note: undefined,
+            };
+            return updated;
           }
-        } else if (plain.kind === "file-link" && plain.url) {
-          const targetId = plain.transferId || msg.id;
-          const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
-            ? "image"
-            : "file";
-          setFeed((prev) => {
-            const idx = prev.findIndex((item) => item.id === targetId);
-            if (idx >= 0) {
-              const updated = [...prev];
-              updated[idx] = {
-                ...updated[idx],
-                remoteUrl: plain.url,
-                progress: 100,
-                status: "complete",
-                note: undefined,
-              };
-              return updated;
+          return [
+            {
+              id: targetId,
+              kind: "image",
+              senderId: msg.senderId,
+              senderName: msg.senderName,
+              isSelf: false,
+              timestamp: msg.timestamp,
+              fileName: plain.fileName || "shared-image.png",
+              mimeType: plain.mimeType || "image/png",
+              sizeBytes: plain.sizeBytes || 0,
+              objectUrl: plain.dataUrl,
+              remoteUrl: plain.url,
+              progress: 100,
+              status: "complete",
+            },
+            ...prev,
+          ];
+        });
+      } else if (plain.kind === "file-link" && plain.url) {
+        const targetId = plain.transferId || msg.id;
+        seenIdsRef.current.add(targetId);
+        const itemKind: "image" | "file" = plain.mimeType?.startsWith("image/")
+          ? "image"
+          : "file";
+        setFeed((prev) => {
+          const idx = prev.findIndex((item) => item.id === targetId);
+          if (idx >= 0) {
+            if (prev[idx].status === "complete" && (prev[idx].objectUrl || prev[idx].remoteUrl)) {
+              return prev;
             }
-            return [
-              {
-                id: targetId,
-                kind: itemKind,
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                isSelf: false,
-                timestamp: msg.timestamp,
-                fileName: plain.fileName || "shared-file",
-                mimeType: plain.mimeType || "application/octet-stream",
-                sizeBytes: plain.sizeBytes || 0,
-                remoteUrl: plain.url,
-                progress: 100,
-                status: "complete",
-              },
-              ...prev,
-            ];
-          });
-          if (phaseRef.current === "host") {
-            void broadcastFromHost(
-              JSON.stringify({
-                type: "file-link",
-                id: targetId,
-                senderId: msg.senderId,
-                senderName: msg.senderName,
-                kind: itemKind,
-                url: plain.url,
-                fileName: plain.fileName || "shared-file",
-                mimeType: plain.mimeType || "application/octet-stream",
-                sizeBytes: plain.sizeBytes || 0,
-                timestamp: msg.timestamp,
-              } satisfies LiveWireMessage)
-            );
+            const updated = [...prev];
+            updated[idx] = {
+              ...updated[idx],
+              remoteUrl: plain.url,
+              progress: 100,
+              status: "complete",
+              note: "Shared via Blob link",
+            };
+            return updated;
           }
-        }
+          return [
+            {
+              id: targetId,
+              kind: itemKind,
+              senderId: msg.senderId,
+              senderName: msg.senderName,
+              isSelf: false,
+              timestamp: msg.timestamp,
+              fileName: plain.fileName || "shared-file",
+              mimeType: plain.mimeType || "application/octet-stream",
+              sizeBytes: plain.sizeBytes || 0,
+              remoteUrl: plain.url,
+              progress: 100,
+              status: "complete",
+              note: "Shared via Blob link",
+            },
+            ...prev,
+          ];
+        });
       }
-    },
-    [broadcastFromHost]
-  );
+    }
+  }, []);
 
   const handleIncomingWireData = useCallback(
-    (rawData: string | ArrayBuffer, fromPeerId?: string) => {
+    (rawData: string | ArrayBuffer, fromPeerId: string) => {
       if (typeof rawData === "string") {
         let msg: LiveWireMessage;
         try {
@@ -641,33 +602,19 @@ export function LivePanel({
           return;
         }
 
-        if (msg.type === "peers") {
-          setPeers(
-            msg.peers
-              .filter((p) => p.peerId !== selfIdRef.current)
-              .map((p) => ({
-                peerId: p.peerId,
-                deviceName: p.deviceName,
-                state: "connected",
-                transport: p.transport || "p2p",
-              }))
-          );
-          return;
-        }
-
         if (msg.type === "hello") {
-          if (phaseRef.current === "host" && fromPeerId) {
-            const rec = hostPeersRef.current.get(fromPeerId);
-            if (rec) {
-              rec.deviceName = msg.deviceName;
-              syncHostPeerList();
-            }
+          const conn = meshPeersRef.current.get(fromPeerId);
+          if (conn) {
+            conn.deviceName = msg.deviceName;
+            syncPeerListUi();
           }
           return;
         }
 
         if (msg.type === "text") {
-          if (msg.senderId === selfIdRef.current) return;
+          if (msg.senderId === selfIdRef.current || seenIdsRef.current.has(msg.id)) {
+            return;
+          }
           seenIdsRef.current.add(msg.id);
           setFeed((prev) => [
             {
@@ -682,40 +629,21 @@ export function LivePanel({
             },
             ...prev,
           ]);
-          if (phaseRef.current === "host" && fromPeerId) {
-            void broadcastFromHost(rawData, fromPeerId);
-            if (relayPeersRef.current.length > 0 && roomKeyRef.current) {
-              void encryptRelayPayload(roomKeyRef.current, {
-                kind: "text",
-                text: msg.text,
-              } satisfies RelayPlainPayload).then(({ iv, ciphertext }) =>
-                fetch(`/api/live/${roomCodeRef.current}`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    action: "relay-send",
-                    peerId: msg.senderId,
-                    hostToken: hostTokenRef.current,
-                    id: msg.id,
-                    senderName: msg.senderName,
-                    iv,
-                    ciphertext,
-                    timestamp: msg.timestamp,
-                  }),
-                }).catch(() => {})
-              );
-            }
-          }
           return;
         }
 
         if (msg.type === "file-start") {
-          if (msg.senderId === selfIdRef.current) return;
+          if (msg.senderId === selfIdRef.current || seenIdsRef.current.has(msg.transferId)) {
+            return;
+          }
+          seenIdsRef.current.add(msg.transferId);
+          const now = Date.now();
           incomingRef.current.set(msg.transferId, {
             meta: msg,
             chunks: [],
             receivedBytes: 0,
-            startTime: Date.now(),
+            startTime: now,
+            lastUiUpdate: now,
           });
           setFeed((prev) => [
             {
@@ -734,65 +662,6 @@ export function LivePanel({
             },
             ...prev,
           ]);
-          if (phaseRef.current === "host" && fromPeerId) {
-            void broadcastFromHost(rawData, fromPeerId);
-            if (relayPeersRef.current.length > 0) {
-              const canBridgeInline =
-                msg.kind === "image" &&
-                msg.sizeBytes <= MAX_INLINE_RELAY_IMAGE_BYTES;
-              const canBridgeBlob = storage?.fileBackend === "blob";
-              const sender = { id: msg.senderId, name: msg.senderName };
-              void postEncryptedRelay(
-                `${msg.transferId}:status`,
-                {
-                  kind: "file-status",
-                  transferId: msg.transferId,
-                  fileName: msg.fileName,
-                  mimeType: msg.mimeType,
-                  sizeBytes: msg.sizeBytes,
-                  status:
-                    canBridgeInline || canBridgeBlob
-                      ? "transferring"
-                      : "failed",
-                  note:
-                    canBridgeInline || canBridgeBlob
-                      ? "Receiving via Host..."
-                      : "Enable Vercel Blob to bridge large files to Relay devices.",
-                },
-                msg.timestamp,
-                sender
-              ).catch(() => {});
-            }
-          }
-          return;
-        }
-
-        if (msg.type === "file-link") {
-          if (msg.senderId === selfIdRef.current || seenIdsRef.current.has(msg.id)) {
-            return;
-          }
-          seenIdsRef.current.add(msg.id);
-          setFeed((prev) => [
-            {
-              id: msg.id,
-              kind: msg.kind,
-              senderId: msg.senderId,
-              senderName: msg.senderName,
-              isSelf: false,
-              timestamp: msg.timestamp,
-              fileName: msg.fileName,
-              mimeType: msg.mimeType,
-              sizeBytes: msg.sizeBytes,
-              objectUrl: msg.dataUrl,
-              remoteUrl: msg.url,
-              progress: 100,
-              status: "complete",
-            },
-            ...prev,
-          ]);
-          if (phaseRef.current === "host" && fromPeerId) {
-            void broadcastFromHost(rawData, fromPeerId);
-          }
           return;
         }
 
@@ -800,15 +669,12 @@ export function LivePanel({
           const transfer = incomingRef.current.get(msg.transferId);
           if (transfer) {
             incomingRef.current.delete(msg.transferId);
-            seenIdsRef.current.add(msg.transferId);
-            const parts = transfer.chunks.map((c) => {
-              const copy = new Uint8Array(c.byteLength);
-              copy.set(c);
-              return copy.buffer;
-            });
-            const blob = new Blob(parts, {
+            const blob = new Blob(transfer.chunks, {
               type: transfer.meta.mimeType || "application/octet-stream",
             });
+            // Free intermediate chunk references right away to minimize peak RAM
+            transfer.chunks.length = 0;
+
             const url = trackObjectUrl(URL.createObjectURL(blob));
             const elapsedSec = Math.max(0.05, (Date.now() - transfer.startTime) / 1000);
             const mbps = Number(
@@ -829,115 +695,10 @@ export function LivePanel({
                   : item
               )
             );
-
-            // Bridge P2P guest's file/image to any Relay-connected guests
-            if (phaseRef.current === "host" && relayPeersRef.current.length > 0) {
-              const sender = {
-                id: transfer.meta.senderId,
-                name: transfer.meta.senderName,
-              };
-              if (
-                transfer.meta.kind === "image" &&
-                blob.size <= MAX_INLINE_RELAY_IMAGE_BYTES
-              ) {
-                const bridgeFile = new File([blob], transfer.meta.fileName, {
-                  type: transfer.meta.mimeType,
-                });
-                void fileToDataUrl(bridgeFile)
-                  .then((dataUrl) =>
-                    postEncryptedRelay(
-                      transfer.meta.transferId,
-                      {
-                        kind: "image",
-                        transferId: transfer.meta.transferId,
-                        dataUrl,
-                        fileName: transfer.meta.fileName,
-                        mimeType: transfer.meta.mimeType,
-                        sizeBytes: transfer.meta.sizeBytes,
-                      },
-                      transfer.meta.timestamp,
-                      sender
-                    )
-                  )
-                  .catch((err) => {
-                    void postEncryptedRelay(
-                      `${transfer.meta.transferId}:err`,
-                      {
-                        kind: "file-status",
-                        transferId: transfer.meta.transferId,
-                        fileName: transfer.meta.fileName,
-                        mimeType: transfer.meta.mimeType,
-                        sizeBytes: transfer.meta.sizeBytes,
-                        status: "failed",
-                        note:
-                          err instanceof Error
-                            ? err.message
-                            : "Relay image bridge failed.",
-                      },
-                      transfer.meta.timestamp,
-                      sender
-                    ).catch(() => {});
-                  });
-              } else if (storage?.fileBackend === "blob") {
-                const bridgeFile = new File([blob], transfer.meta.fileName, {
-                  type: transfer.meta.mimeType,
-                });
-                void postEncryptedRelay(
-                  `${transfer.meta.transferId}:uploading`,
-                  {
-                    kind: "file-status",
-                    transferId: transfer.meta.transferId,
-                    fileName: transfer.meta.fileName,
-                    mimeType: transfer.meta.mimeType,
-                    sizeBytes: transfer.meta.sizeBytes,
-                    status: "transferring",
-                    note: "Host uploading to Relay...",
-                  },
-                  transfer.meta.timestamp,
-                  sender
-                ).catch(() => {});
-                void uploadRelayBlobFile(bridgeFile, transfer.meta.kind)
-                  .then((remoteUrl) =>
-                    postEncryptedRelay(
-                      transfer.meta.transferId,
-                      {
-                        kind: "file-link",
-                        transferId: transfer.meta.transferId,
-                        url: remoteUrl,
-                        fileName: transfer.meta.fileName,
-                        mimeType: transfer.meta.mimeType,
-                        sizeBytes: transfer.meta.sizeBytes,
-                      },
-                      transfer.meta.timestamp,
-                      sender
-                    )
-                  )
-                  .catch((err) => {
-                    void postEncryptedRelay(
-                      `${transfer.meta.transferId}:err`,
-                      {
-                        kind: "file-status",
-                        transferId: transfer.meta.transferId,
-                        fileName: transfer.meta.fileName,
-                        mimeType: transfer.meta.mimeType,
-                        sizeBytes: transfer.meta.sizeBytes,
-                        status: "failed",
-                        note:
-                          err instanceof Error
-                            ? err.message
-                            : "Host Blob upload failed.",
-                      },
-                      transfer.meta.timestamp,
-                      sender
-                    ).catch(() => {});
-                  });
-              }
-            }
           }
-          if (phaseRef.current === "host" && fromPeerId) {
-            void broadcastFromHost(rawData, fromPeerId);
-          }
+          return;
         }
+
         return;
       }
 
@@ -945,165 +706,400 @@ export function LivePanel({
         const decoded = decodeBinaryChunk(rawData);
         if (!decoded) return;
         const transfer = incomingRef.current.get(decoded.transferId);
-        if (transfer) {
-          transfer.chunks.push(decoded.chunk);
-          transfer.receivedBytes += decoded.chunk.byteLength;
-          const pct = Math.min(
-            99,
-            Math.round(
-              (transfer.receivedBytes / Math.max(1, transfer.meta.sizeBytes)) * 100
-            )
-          );
-          const elapsedSec = Math.max(0.1, (Date.now() - transfer.startTime) / 1000);
-          const mbps = Number(
-            (transfer.receivedBytes / (1024 * 1024) / elapsedSec).toFixed(2)
-          );
-          setFeed((prev) =>
-            prev.map((item) =>
-              item.id === decoded.transferId
-                ? {
-                    ...item,
-                    receivedBytes: transfer.receivedBytes,
-                    progress: pct,
-                    speedMbps: mbps,
-                  }
-                : item
-            )
-          );
+        if (!transfer) return;
+
+        transfer.chunks.push(decoded.chunk);
+        transfer.receivedBytes += decoded.chunk.byteLength;
+
+        const now = Date.now();
+        if (now - transfer.lastUiUpdate < PROGRESS_THROTTLE_MS) {
+          return;
         }
-        if (phaseRef.current === "host" && fromPeerId) {
-          void broadcastFromHost(rawData, fromPeerId);
-        }
+        transfer.lastUiUpdate = now;
+
+        const pct = Math.min(
+          99,
+          Math.round(
+            (transfer.receivedBytes / Math.max(1, transfer.meta.sizeBytes)) * 100
+          )
+        );
+        const elapsedSec = Math.max(0.1, (now - transfer.startTime) / 1000);
+        const mbps = Number(
+          (transfer.receivedBytes / (1024 * 1024) / elapsedSec).toFixed(2)
+        );
+
+        const received = transfer.receivedBytes;
+        setFeed((prev) =>
+          prev.map((item) =>
+            item.id === decoded.transferId
+              ? {
+                  ...item,
+                  receivedBytes: received,
+                  progress: pct,
+                  speedMbps: mbps,
+                }
+              : item
+          )
+        );
       }
     },
-    [
-      broadcastFromHost,
-      postEncryptedRelay,
-      storage?.fileBackend,
-      syncHostPeerList,
-      uploadRelayBlobFile,
-    ]
+    [syncPeerListUi]
   );
 
-  const acceptOfferAsHost = useCallback(
+  const setupPeerConnection = useCallback(
     async (
-      room: string,
-      hostToken: string,
-      offer: { peerId: string; deviceName: string; sdp: string }
-    ) => {
-      const existing = hostPeersRef.current.get(offer.peerId);
-      if (existing) {
+      conn: MeshPeerConn,
+      options: { initiator: boolean }
+    ): Promise<RTCPeerConnection> => {
+      if (conn.pc) {
+        if (conn.fallbackTimer !== null) {
+          window.clearTimeout(conn.fallbackTimer);
+          conn.fallbackTimer = null;
+        }
+        if (conn.candidateFlushTimer !== null) {
+          window.clearTimeout(conn.candidateFlushTimer);
+          conn.candidateFlushTimer = null;
+        }
+        if (conn.channel) {
+          channelQueuesRef.current.delete(conn.channel);
+          try {
+            conn.channel.close();
+          } catch {}
+          conn.channel = null;
+        }
         try {
-          existing.channel?.close();
-          existing.pc.close();
+          conn.pc.close();
         } catch {}
-        hostPeersRef.current.delete(offer.peerId);
+        conn.pc = null;
+        conn.pendingRemoteCandidates = [];
+        conn.candidateQueue = [];
+        conn.remoteDescSet = false;
       }
 
-      const iceServers = await fetchIceServers();
+      const { iceServers } = await getIceConfig();
       const pc = new RTCPeerConnection({
         iceServers,
-        iceCandidatePoolSize: 4,
+        iceCandidatePoolSize: 6,
       });
-      const record: HostPeerRecord = {
-        peerId: offer.peerId,
-        deviceName: offer.deviceName,
-        pc,
-        channel: null,
-        state: "connecting",
-      };
-      hostPeersRef.current.set(offer.peerId, record);
-      syncHostPeerList();
+      conn.pc = pc;
+      conn.transport = "connecting";
 
-      pc.ondatachannel = (event) => {
-        const channel = event.channel;
+      const attachChannel = (channel: RTCDataChannel) => {
         channel.binaryType = "arraybuffer";
-        record.channel = channel;
+        conn.channel = channel;
 
         channel.onopen = () => {
-          record.state = "connected";
-          syncHostPeerList();
+          if (conn.fallbackTimer !== null) {
+            window.clearTimeout(conn.fallbackTimer);
+            conn.fallbackTimer = null;
+          }
+          conn.transport = "p2p";
+          syncPeerListUi();
+          try {
+            channel.send(
+              JSON.stringify({
+                type: "hello",
+                peerId: selfIdRef.current,
+                deviceName: deviceNameRef.current,
+              } satisfies LiveWireMessage)
+            );
+          } catch {}
         };
+
         channel.onclose = () => {
           channelQueuesRef.current.delete(channel);
-          hostPeersRef.current.delete(offer.peerId);
-          syncHostPeerList();
+          if (conn.channel === channel) {
+            conn.channel = null;
+          }
+          if (meshPeersRef.current.has(conn.peerId)) {
+            conn.transport = "relay";
+            syncPeerListUi();
+          }
         };
-        channel.onmessage = (msgEvent) => {
-          handleIncomingWireData(msgEvent.data as string | ArrayBuffer, offer.peerId);
+
+        channel.onmessage = (event) => {
+          handleIncomingWireData(event.data as string | ArrayBuffer, conn.peerId);
         };
+      };
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) {
+          flushLocalCandidates(conn);
+          return;
+        }
+        conn.candidateQueue.push(event.candidate.toJSON());
+        if (conn.candidateFlushTimer === null) {
+          conn.candidateFlushTimer = window.setTimeout(
+            () => flushLocalCandidates(conn),
+            CANDIDATE_BATCH_MS
+          );
+        }
       };
 
       pc.onconnectionstatechange = () => {
         const st = pc.connectionState;
-        record.state = st;
-        if (st === "failed" || st === "closed" || st === "disconnected") {
-          hostPeersRef.current.delete(offer.peerId);
+        if (st === "connected" && conn.channel?.readyState === "open") {
+          if (conn.fallbackTimer !== null) {
+            window.clearTimeout(conn.fallbackTimer);
+            conn.fallbackTimer = null;
+          }
+          conn.transport = "p2p";
+          syncPeerListUi();
+        } else if (st === "failed" || st === "closed") {
+          if (conn.channel?.readyState !== "open") {
+            conn.transport = "relay";
+            syncPeerListUi();
+          }
         }
-        syncHostPeerList();
       };
 
-      await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      const gatheredSdp = await gatherIceSdp(pc, 4500);
+      conn.fallbackTimer = window.setTimeout(() => {
+        conn.fallbackTimer = null;
+        if (
+          meshPeersRef.current.has(conn.peerId) &&
+          conn.channel?.readyState !== "open"
+        ) {
+          conn.transport = "relay";
+          syncPeerListUi();
+        }
+      }, P2P_CONNECT_FALLBACK_MS);
 
-      await fetch(`/api/live/${room}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "answer",
-          hostToken,
-          peerId: offer.peerId,
-          sdp: gatheredSdp,
-        }),
-      });
+      if (options.initiator) {
+        const channel = pc.createDataChannel("clipbox", { ordered: true });
+        attachChannel(channel);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (offer.sdp && roomCodeRef.current) {
+          await postMeshSignal(roomCodeRef.current, conn.peerId, "offer", {
+            sdp: offer.sdp,
+          });
+        }
+      } else {
+        pc.ondatachannel = (event) => {
+          attachChannel(event.channel);
+        };
+      }
+
+      syncPeerListUi();
+      return pc;
     },
-    [handleIncomingWireData, syncHostPeerList]
+    [
+      flushLocalCandidates,
+      getIceConfig,
+      handleIncomingWireData,
+      postMeshSignal,
+      syncPeerListUi,
+    ]
   );
 
-  const runHostPollTick = useCallback(
-    async (room: string, token: string) => {
-      if (phaseRef.current !== "host") return;
-      if (roomLockedRef.current && relayPeersRef.current.length === 0) return;
+  const handleMeshSignals = useCallback(
+    async (signals: MeshSignalRecord[]) => {
+      for (const sig of signals) {
+        if (!sig.from || sig.from === selfIdRef.current) continue;
+
+        let conn = meshPeersRef.current.get(sig.from);
+        if (!conn) {
+          conn = {
+            peerId: sig.from,
+            deviceName: sig.fromName || "Device",
+            isHost: false,
+            pc: null,
+            channel: null,
+            transport: "connecting",
+            pendingRemoteCandidates: [],
+            remoteDescSet: false,
+            fallbackTimer: null,
+            candidateQueue: [],
+            candidateFlushTimer: null,
+          };
+          meshPeersRef.current.set(sig.from, conn);
+        }
+
+        if (sig.kind === "offer" && sig.sdp) {
+          try {
+            const pc = await setupPeerConnection(conn, { initiator: false });
+            await pc.setRemoteDescription({ type: "offer", sdp: sig.sdp });
+            conn.remoteDescSet = true;
+
+            for (const cand of conn.pendingRemoteCandidates.splice(0)) {
+              await pc.addIceCandidate(cand).catch(() => {});
+            }
+
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            if (answer.sdp && roomCodeRef.current) {
+              await postMeshSignal(roomCodeRef.current, conn.peerId, "answer", {
+                sdp: answer.sdp,
+              });
+            }
+          } catch {}
+        } else if (sig.kind === "answer" && sig.sdp) {
+          const pc = conn.pc;
+          if (pc && pc.signalingState === "have-local-offer") {
+            try {
+              await pc.setRemoteDescription({ type: "answer", sdp: sig.sdp });
+              conn.remoteDescSet = true;
+              for (const cand of conn.pendingRemoteCandidates.splice(0)) {
+                await pc.addIceCandidate(cand).catch(() => {});
+              }
+            } catch {}
+          }
+        } else if (sig.kind === "candidates" && sig.candidates?.length) {
+          for (const cand of sig.candidates) {
+            if (conn.pc && conn.remoteDescSet) {
+              await conn.pc.addIceCandidate(cand).catch(() => {});
+            } else {
+              conn.pendingRemoteCandidates.push(cand);
+            }
+          }
+        }
+      }
+    },
+    [postMeshSignal, setupPeerConnection]
+  );
+
+  const reconcileMeshPeers = useCallback(
+    (serverPeers: MeshPeerRecord[]) => {
+      const serverIds = new Set(serverPeers.map((p) => p.peerId));
+      let changed = false;
+
+      for (const [peerId, conn] of meshPeersRef.current.entries()) {
+        if (!serverIds.has(peerId)) {
+          closeMeshConnection(conn);
+          meshPeersRef.current.delete(peerId);
+          changed = true;
+        }
+      }
+
+      for (const remote of serverPeers) {
+        if (remote.peerId === selfIdRef.current) continue;
+        const existing = meshPeersRef.current.get(remote.peerId);
+        if (existing) {
+          if (
+            existing.deviceName !== remote.deviceName ||
+            existing.isHost !== remote.isHost
+          ) {
+            existing.deviceName = remote.deviceName;
+            existing.isHost = remote.isHost;
+            changed = true;
+          }
+          continue;
+        }
+
+        const conn: MeshPeerConn = {
+          peerId: remote.peerId,
+          deviceName: remote.deviceName,
+          isHost: remote.isHost,
+          pc: null,
+          channel: null,
+          transport: "connecting",
+          pendingRemoteCandidates: [],
+          remoteDescSet: false,
+          fallbackTimer: null,
+          candidateQueue: [],
+          candidateFlushTimer: null,
+        };
+        meshPeersRef.current.set(remote.peerId, conn);
+        changed = true;
+
+        if (selfIdRef.current < remote.peerId) {
+          void setupPeerConnection(conn, { initiator: true }).catch(() => {
+            conn.transport = "relay";
+            syncPeerListUi();
+          });
+        } else {
+          // Non-initiator waits for the peer's offer, with fallback timer to Relay
+          conn.fallbackTimer = window.setTimeout(() => {
+            conn.fallbackTimer = null;
+            if (
+              meshPeersRef.current.has(conn.peerId) &&
+              conn.channel?.readyState !== "open"
+            ) {
+              conn.transport = "relay";
+              syncPeerListUi();
+            }
+          }, P2P_CONNECT_FALLBACK_MS);
+        }
+      }
+
+      if (changed) {
+        syncPeerListUi();
+      }
+    },
+    [closeMeshConnection, setupPeerConnection, syncPeerListUi]
+  );
+
+  const runMeshPollTick = useCallback(
+    async (room: string) => {
+      if (phaseRef.current !== "host" && phaseRef.current !== "guest") return;
 
       try {
-        const pollRes = await fetch(
-          `/api/live/${room}?role=host&token=${encodeURIComponent(
-            token
-          )}&since=${lastSeqRef.current}`,
-          { cache: "no-store" }
-        );
-        if (!pollRes.ok) return;
-        const pollData = (await pollRes.json()) as {
+        const params = new URLSearchParams({
+          role: "mesh",
+          peerId: selfIdRef.current,
+          since: String(lastSeqRef.current),
+        });
+        if (phaseRef.current === "host" && hostTokenRef.current) {
+          params.set("token", hostTokenRef.current);
+        }
+
+        const res = await fetch(`/api/live/${room}?${params.toString()}`, {
+          cache: "no-store",
+        });
+
+        if (res.status === 404) {
+          cleanupAllConnections();
+          roomKeyRef.current = null;
+          phaseRef.current = "idle";
+          roomCodeRef.current = "";
+          setPhase("idle");
+          setRoomCode("");
+          setQrDataUrl(null);
+          setError("Live room closed or expired.");
+          return;
+        }
+
+        if (!res.ok) return;
+
+        const data = (await res.json()) as {
           locked: boolean;
-          offers: Array<{ peerId: string; deviceName: string; sdp: string }>;
-          relayPeers?: Array<{ peerId: string; deviceName: string }>;
-          relayMessages?: RelayWireRecord[];
+          peers: MeshPeerRecord[];
+          signals: MeshSignalRecord[];
+          messages: RelayWireRecord[];
         };
 
-        for (const offer of pollData.offers) {
-          await acceptOfferAsHost(room, token, offer);
+        if (data.locked !== roomLockedRef.current) {
+          roomLockedRef.current = data.locked;
+          setRoomLocked(data.locked);
         }
 
-        const nextRelayPeers = pollData.relayPeers ?? [];
-        const changed =
-          nextRelayPeers.length !== relayPeersRef.current.length ||
-          nextRelayPeers.some(
-            (p, idx) => p.peerId !== relayPeersRef.current[idx]?.peerId
-          );
-        if (changed) {
-          relayPeersRef.current = nextRelayPeers;
-          syncHostPeerList();
+        reconcileMeshPeers(data.peers ?? []);
+
+        if (data.signals?.length) {
+          await handleMeshSignals(data.signals);
         }
 
-        if (pollData.relayMessages?.length) {
-          await processRelayMessages(pollData.relayMessages);
+        if (data.messages?.length) {
+          await processRelayMessages(data.messages);
         }
       } catch {}
     },
-    [acceptOfferAsHost, processRelayMessages, syncHostPeerList]
+    [
+      cleanupAllConnections,
+      handleMeshSignals,
+      processRelayMessages,
+      reconcileMeshPeers,
+    ]
   );
+
+  const retryPeerP2p = (peerId: string) => {
+    const conn = meshPeersRef.current.get(peerId);
+    if (!conn) return;
+    void setupPeerConnection(conn, { initiator: true }).catch(() => {
+      conn.transport = "relay";
+      syncPeerListUi();
+    });
+  };
 
   const startHostRoom = async () => {
     setError(null);
@@ -1128,11 +1124,25 @@ export function LivePanel({
       phaseRef.current = "host";
       roomCodeRef.current = room;
       roomLockedRef.current = false;
-      setTransportMode("p2p");
+
+      // Register host in mesh room directory
+      await fetch(`/api/live/${room}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "mesh-join",
+          peerId: selfIdRef.current,
+          deviceName: deviceNameRef.current,
+          hostToken: token,
+        }),
+      });
+
       setRoomCode(room);
       setRoomLocked(false);
       setPhase("host");
       setFeed([]);
+
+      void getIceConfig();
 
       const shareUrl = `${window.location.origin}/live/${room}`;
       const qr = await QRCode.toDataURL(shareUrl, {
@@ -1142,9 +1152,10 @@ export function LivePanel({
       });
       setQrDataUrl(qr);
 
+      void runMeshPollTick(room);
       pollTimerRef.current = window.setInterval(() => {
-        void runHostPollTick(room, token);
-      }, 2200);
+        void runMeshPollTick(room);
+      }, 1800);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start live room.");
     }
@@ -1166,305 +1177,77 @@ export function LivePanel({
       if (!res.ok) return;
       roomLockedRef.current = nextLocked;
       setRoomLocked(nextLocked);
-      if (!nextLocked) {
-        void runHostPollTick(roomCode, hostTokenRef.current);
-      }
     } catch {}
   };
 
-  const enterRelayFallback = useCallback(
-    async (room: string) => {
-      if (phaseRef.current !== "joining") return;
-      setJoinStatus("NAT blocked P2P — switching to E2EE Relay...");
-
-      try {
-        guestChannelRef.current?.close();
-      } catch {}
-      guestChannelRef.current = null;
-      try {
-        guestPcRef.current?.close();
-      } catch {}
-      guestPcRef.current = null;
-
-      const peerId = selfIdRef.current;
-      const res = await fetch(`/api/live/${room}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "relay-join",
-          peerId,
-          deviceName: deviceNameRef.current,
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        roomSecret?: string;
-        hostName?: string;
-        peers?: Array<{ peerId: string; deviceName: string }>;
-        messages?: RelayWireRecord[];
-      };
-
-      if (!res.ok || !data.roomSecret) {
-        throw new Error(data.error || "Could not connect to live room.");
-      }
-
-      roomKeyRef.current = await deriveRoomKey(room, data.roomSecret);
-      roomCodeRef.current = room;
-      transportModeRef.current = "relay";
-      phaseRef.current = "guest";
-      setTransportMode("relay");
-      setPhase("guest");
-      setError(null);
-
-      const initialPeers: ConnectedPeer[] = [
-        {
-          peerId: "host",
-          deviceName: `${data.hostName || "Host"} (Host)`,
-          state: "connected",
-          transport: "relay",
-        },
-        ...(data.peers || [])
-          .filter((p) => p.peerId !== peerId)
-          .map((p) => ({
-            peerId: p.peerId,
-            deviceName: p.deviceName,
-            state: "connected",
-            transport: "relay" as const,
-          })),
-      ];
-      setPeers(initialPeers);
-
-      if (data.messages?.length) {
-        await processRelayMessages(data.messages);
-      }
-
-      pollTimerRef.current = window.setInterval(async () => {
-        if (phaseRef.current !== "guest" || transportModeRef.current !== "relay") {
-          return;
-        }
-        try {
-          const pollRes = await fetch(
-            `/api/live/${room}?role=relay&peerId=${encodeURIComponent(
-              peerId
-            )}&since=${lastSeqRef.current}`,
-            { cache: "no-store" }
-          );
-          if (pollRes.status === 404) {
-            setError("Host closed the live room.");
-            setPeers([]);
-            if (pollTimerRef.current !== null) {
-              window.clearInterval(pollTimerRef.current);
-              pollTimerRef.current = null;
-            }
-            return;
-          }
-          if (!pollRes.ok) return;
-          const pollData = (await pollRes.json()) as {
-            hostName: string;
-            peers: Array<{ peerId: string; deviceName: string }>;
-            messages: RelayWireRecord[];
-          };
-          setPeers([
-            {
-              peerId: "host",
-              deviceName: `${pollData.hostName} (Host)`,
-              state: "connected",
-              transport: "relay",
-            },
-            ...pollData.peers
-              .filter((p) => p.peerId !== peerId)
-              .map((p) => ({
-                peerId: p.peerId,
-                deviceName: p.deviceName,
-                state: "connected",
-                transport: "relay" as const,
-              })),
-          ]);
-          if (pollData.messages?.length) {
-            await processRelayMessages(pollData.messages);
-          }
-        } catch {}
-      }, 2000);
-    },
-    [processRelayMessages]
-  );
-
   const joinRoom = useCallback(
-    async (targetRoom: string) => {
-      const cleaned = targetRoom.replace(/\D/g, "").slice(0, 6);
+    async (rawCode: string) => {
+      const cleaned = rawCode.replace(/\D/g, "").slice(0, 6);
       if (cleaned.length !== 6) {
-        setError("Please enter a valid 6-digit live room code.");
+        setError("Enter a valid 6-digit live room code.");
         return;
       }
 
       setError(null);
       cleanupAllConnections();
       phaseRef.current = "joining";
-      roomCodeRef.current = cleaned;
       setPhase("joining");
-      setJoinStatus(`Connecting to ${cleaned}...`);
-      setTransportMode("p2p");
-      setRoomCode(cleaned);
-      setFeed([]);
-      guestPollStopRef.current = false;
-
-      let p2pTimer: number | null = null;
-      const clearP2pTimer = () => {
-        if (p2pTimer !== null) {
-          window.clearTimeout(p2pTimer);
-          p2pTimer = null;
-        }
-      };
-
-      const switchToRelay = async () => {
-        clearP2pTimer();
-        if (phaseRef.current !== "joining") return;
-        guestPollStopRef.current = true;
-        try {
-          await enterRelayFallback(cleaned);
-        } catch (err) {
-          cleanupAllConnections();
-          phaseRef.current = "idle";
-          setPhase("idle");
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Could not connect to live room."
-          );
-        }
-      };
+      setJoinStatus("Joining mesh room...");
 
       try {
-        const peerId = selfIdRef.current;
-        const iceServers = await fetchIceServers();
-        const pc = new RTCPeerConnection({
-          iceServers,
-          iceCandidatePoolSize: 4,
-        });
-        guestPcRef.current = pc;
-
-        const channel = pc.createDataChannel("clipbox", { ordered: true });
-        channel.binaryType = "arraybuffer";
-        guestChannelRef.current = channel;
-
-        channel.onopen = () => {
-          clearP2pTimer();
-          guestPollStopRef.current = true;
-          transportModeRef.current = "p2p";
-          phaseRef.current = "guest";
-          setTransportMode("p2p");
-          setPhase("guest");
-          try {
-            channel.send(
-              JSON.stringify({
-                type: "hello",
-                peerId,
-                deviceName: deviceNameRef.current,
-              } satisfies LiveWireMessage)
-            );
-          } catch {}
-        };
-
-        channel.onclose = () => {
-          if (
-            phaseRef.current === "guest" &&
-            transportModeRef.current === "p2p"
-          ) {
-            setError("Host closed the live room or connection dropped.");
-            setPeers([]);
-          }
-        };
-
-        channel.onmessage = (event) => {
-          handleIncomingWireData(event.data as string | ArrayBuffer);
-        };
-
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === "failed" && phaseRef.current === "joining") {
-            void switchToRelay();
-          }
-        };
-
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        const gatheredSdp = await gatherIceSdp(pc, 4500);
-
-        const offerRes = await fetch(`/api/live/${cleaned}`, {
+        const joinRes = await fetch(`/api/live/${cleaned}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            action: "offer",
-            peerId,
+            action: "mesh-join",
+            peerId: selfIdRef.current,
             deviceName: deviceNameRef.current,
-            sdp: gatheredSdp,
           }),
         });
-        const offerData = await offerRes.json();
-        if (!offerRes.ok) {
-          throw new Error(offerData.error || "Could not join live room.");
+        const joinData = (await joinRes.json()) as {
+          error?: string;
+          roomSecret?: string;
+          locked?: boolean;
+          peers?: MeshPeerRecord[];
+          messages?: RelayWireRecord[];
+        };
+        if (!joinRes.ok || !joinData.roomSecret) {
+          throw new Error(joinData.error || "Could not join live room.");
         }
 
-        // Poll for host SDP answer
-        let answered = false;
-        for (let attempt = 0; attempt < 20; attempt++) {
-          if (guestPollStopRef.current) break;
-          await new Promise((r) => window.setTimeout(r, 1200));
-          if (guestPollStopRef.current) break;
+        roomKeyRef.current = await deriveRoomKey(cleaned, joinData.roomSecret);
+        phaseRef.current = "guest";
+        roomCodeRef.current = cleaned;
+        roomLockedRef.current = Boolean(joinData.locked);
+        setRoomCode(cleaned);
+        setRoomLocked(Boolean(joinData.locked));
+        setPhase("guest");
+        setFeed([]);
 
-          const ansRes = await fetch(
-            `/api/live/${cleaned}?role=guest&peerId=${encodeURIComponent(peerId)}`,
-            { cache: "no-store" }
-          );
-          if (ansRes.status === 404) {
-            throw new Error("Live room closed or expired.");
-          }
-          if (!ansRes.ok) continue;
-
-          const ansData = (await ansRes.json()) as {
-            answer: { hostName: string; sdp: string } | null;
-          };
-          if (ansData.answer) {
-            await pc.setRemoteDescription({
-              type: "answer",
-              sdp: ansData.answer.sdp,
-            });
-            answered = true;
-            setJoinStatus("Negotiating direct P2P...");
-            setPeers([
-              {
-                peerId: "host",
-                deviceName: `${ansData.answer.hostName} (Host)`,
-                state: "connecting",
-                transport: "p2p",
-              },
-            ]);
-            break;
-          }
+        void getIceConfig();
+        reconcileMeshPeers(joinData.peers ?? []);
+        if (joinData.messages?.length) {
+          await processRelayMessages(joinData.messages);
         }
 
-        if (!answered && !guestPollStopRef.current) {
-          await switchToRelay();
-          return;
-        }
-
-        // Wait up to 8s for direct WebRTC P2P; automatically fall back to E2EE Relay on strict NAT
-        p2pTimer = window.setTimeout(() => {
-          if (
-            phaseRef.current === "joining" &&
-            guestChannelRef.current?.readyState !== "open"
-          ) {
-            void switchToRelay();
-          }
-        }, 8000);
+        void runMeshPollTick(cleaned);
+        pollTimerRef.current = window.setInterval(() => {
+          void runMeshPollTick(cleaned);
+        }, 1800);
       } catch (err) {
-        clearP2pTimer();
         cleanupAllConnections();
         phaseRef.current = "idle";
         setPhase("idle");
         setError(err instanceof Error ? err.message : "Failed to join live room.");
       }
     },
-    [cleanupAllConnections, enterRelayFallback, handleIncomingWireData]
+    [
+      cleanupAllConnections,
+      getIceConfig,
+      processRelayMessages,
+      reconcileMeshPeers,
+      runMeshPollTick,
+    ]
   );
 
   useEffect(() => {
@@ -1492,53 +1275,52 @@ export function LivePanel({
     setRoomLocked(false);
     setError(null);
 
-    if (activePhase === "host" && activeRoom && token) {
-      try {
-        await fetch(`/api/live/${activeRoom}`, {
-          method: "DELETE",
-          headers: { "x-host-token": token },
-        });
-      } catch {}
-      hostTokenRef.current = "";
+    if (activeRoom) {
+      if (activePhase === "host" && token) {
+        try {
+          await fetch(`/api/live/${activeRoom}`, {
+            method: "DELETE",
+            headers: { "x-host-token": token },
+          });
+        } catch {}
+        hostTokenRef.current = "";
+      } else {
+        try {
+          await fetch(`/api/live/${activeRoom}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "mesh-leave",
+              peerId: selfIdRef.current,
+            }),
+          });
+        } catch {}
+      }
     }
   };
 
-  const getOpenP2pChannels = (): RTCDataChannel[] => {
-    if (phaseRef.current === "host") {
-      return Array.from(hostPeersRef.current.values())
-        .map((p) => p.channel)
-        .filter((c): c is RTCDataChannel => Boolean(c && c.readyState === "open"));
-    }
-    if (
-      phaseRef.current === "guest" &&
-      transportModeRef.current === "p2p" &&
-      guestChannelRef.current?.readyState === "open"
-    ) {
-      return [guestChannelRef.current];
-    }
-    return [];
-  };
+  const getOpenP2pChannels = (): RTCDataChannel[] =>
+    Array.from(meshPeersRef.current.values())
+      .map((conn) => conn.channel)
+      .filter((ch): ch is RTCDataChannel => Boolean(ch && ch.readyState === "open"));
 
-  const hasRelayTargets = (): boolean => {
-    if (phaseRef.current === "guest" && transportModeRef.current === "relay") {
-      return true;
-    }
-    if (phaseRef.current === "host" && relayPeersRef.current.length > 0) {
-      return true;
-    }
-    return false;
-  };
+  const getRelayOnlyCount = (): number =>
+    Array.from(meshPeersRef.current.values()).filter(
+      (conn) => conn.channel?.readyState !== "open"
+    ).length;
 
   const sendLiveText = async (textToSend: string) => {
     const trimmed = textToSend.trim();
     if (!trimmed) return;
-    const channels = getOpenP2pChannels();
-    const useRelay = hasRelayTargets();
 
-    if (!channels.length && !useRelay) {
-      setError("Wait for at least one device to connect before sending.");
+    const totalPeers = meshPeersRef.current.size;
+    if (totalPeers === 0) {
+      setError("Wait for at least one device to join before sending.");
       return;
     }
+
+    const channels = getOpenP2pChannels();
+    const relayPendingCount = getRelayOnlyCount();
 
     setError(null);
     const id = createClientId();
@@ -1555,10 +1337,10 @@ export function LivePanel({
           text: trimmed,
           timestamp: now,
         } satisfies LiveWireMessage);
-        await Promise.all(channels.map((ch) => enqueueChannelSend(ch, raw)));
+        await Promise.allSettled(channels.map((ch) => enqueueChannelSend(ch, raw)));
       }
 
-      if (useRelay) {
+      if (relayPendingCount > 0) {
         await postEncryptedRelay(id, { kind: "text", text: trimmed }, now);
       }
 
@@ -1581,26 +1363,97 @@ export function LivePanel({
     }
   };
 
+  const shareItemViaCloud = async (transferId: string) => {
+    const file = localFilesRef.current.get(transferId);
+    if (!file) {
+      setError("Original file is no longer in memory. Select the file again.");
+      return;
+    }
+
+    setError(null);
+    setFeed((prev) =>
+      prev.map((item) =>
+        item.id === transferId
+          ? {
+              ...item,
+              cloudSharing: true,
+              status: "transferring",
+              progress: 0,
+              note: "Uploading to Vercel Blob for Relay devices...",
+            }
+          : item
+      )
+    );
+
+    try {
+      const kind: "image" | "file" = file.type.startsWith("image/") ? "image" : "file";
+      const remoteUrl = await uploadRelayBlobFile(file, kind, (pct) => {
+        setFeed((prev) =>
+          prev.map((item) =>
+            item.id === transferId ? { ...item, progress: pct } : item
+          )
+        );
+      });
+
+      await postEncryptedRelay(
+        transferId,
+        {
+          kind: "file-link",
+          transferId,
+          url: remoteUrl,
+          fileName: file.name,
+          mimeType: file.type || "application/octet-stream",
+          sizeBytes: file.size,
+        },
+        Date.now()
+      );
+
+      localFilesRef.current.delete(transferId);
+      setFeed((prev) =>
+        prev.map((item) =>
+          item.id === transferId
+            ? {
+                ...item,
+                status: "complete",
+                progress: 100,
+                canCloudShare: false,
+                cloudSharing: false,
+                remoteUrl,
+                note: "Shared via Blob link",
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      setFeed((prev) =>
+        prev.map((item) =>
+          item.id === transferId
+            ? {
+                ...item,
+                cloudSharing: false,
+                status: "failed",
+                note:
+                  err instanceof Error ? err.message : "Could not upload to Blob.",
+              }
+            : item
+        )
+      );
+    }
+  };
+
   const sendLiveBinary = useCallback(
     async (file: File) => {
-      const channels =
-        phaseRef.current === "host"
-          ? Array.from(hostPeersRef.current.values())
-              .map((p) => p.channel)
-              .filter((c): c is RTCDataChannel => Boolean(c && c.readyState === "open"))
-          : transportModeRef.current === "p2p" &&
-            guestChannelRef.current?.readyState === "open"
-          ? [guestChannelRef.current]
-          : [];
-
-      const useRelay =
-        (phaseRef.current === "guest" && transportModeRef.current === "relay") ||
-        (phaseRef.current === "host" && relayPeersRef.current.length > 0);
-
-      if (!channels.length && !useRelay) {
-        setError("Wait for at least one device to connect before sending files.");
+      if (meshPeersRef.current.size === 0) {
+        setError("Wait for at least one device to join before sending files.");
         return;
       }
+
+      const channels = Array.from(meshPeersRef.current.values())
+        .map((conn) => conn.channel)
+        .filter((ch): ch is RTCDataChannel => Boolean(ch && ch.readyState === "open"));
+      const relayPendingCount = Array.from(meshPeersRef.current.values()).filter(
+        (conn) => conn.channel?.readyState !== "open"
+      ).length;
 
       setError(null);
       const transferId = createClientId();
@@ -1625,6 +1478,8 @@ export function LivePanel({
           receivedBytes: 0,
           progress: 0,
           objectUrl: previewUrl,
+          p2pCount: channels.length,
+          relayPendingCount,
           status: "transferring",
         },
         ...prev,
@@ -1633,28 +1488,7 @@ export function LivePanel({
       try {
         const startTime = Date.now();
 
-        if (
-          channels.length > 0 &&
-          useRelay &&
-          storage?.fileBackend === "blob" &&
-          !(kind === "image" && file.size <= MAX_INLINE_RELAY_IMAGE_BYTES)
-        ) {
-          void postEncryptedRelay(
-            `${transferId}:status`,
-            {
-              kind: "file-status",
-              transferId,
-              fileName: file.name,
-              mimeType,
-              sizeBytes: file.size,
-              status: "transferring",
-              note: "Uploading for Relay devices...",
-            },
-            now
-          ).catch(() => {});
-        }
-
-        // 1. Stream directly via WebRTC DataChannels to any P2P-connected peers
+        // 1. Stream directly P2P to all open mesh DataChannels (0 storage, full speed)
         if (channels.length > 0) {
           const startRaw = JSON.stringify({
             type: "file-start",
@@ -1667,86 +1501,89 @@ export function LivePanel({
             sizeBytes: file.size,
             timestamp: now,
           } satisfies LiveWireMessage);
-          await Promise.all(
+          await Promise.allSettled(
             channels.map((ch) => enqueueChannelSend(ch, startRaw))
           );
 
           let offset = 0;
+          let lastUiUpdate = 0;
           while (offset < file.size) {
             const slice = file.slice(offset, offset + LIVE_CHUNK_SIZE);
             const buf = await slice.arrayBuffer();
             const framed = encodeBinaryChunk(transferId, new Uint8Array(buf));
-            await Promise.all(
+            await Promise.allSettled(
               channels.map((ch) => enqueueChannelSend(ch, framed))
             );
             offset += buf.byteLength;
-            const pct = Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100));
-            const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
-            const mbps = Number((offset / (1024 * 1024) / elapsedSec).toFixed(2));
-            setFeed((prev) =>
-              prev.map((item) =>
-                item.id === transferId
-                  ? { ...item, receivedBytes: offset, progress: pct, speedMbps: mbps }
-                  : item
-              )
-            );
+
+            const tNow = Date.now();
+            if (tNow - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+              lastUiUpdate = tNow;
+              const pct = Math.min(
+                99,
+                Math.round((offset / Math.max(1, file.size)) * 100)
+              );
+              const elapsedSec = Math.max(0.1, (tNow - startTime) / 1000);
+              const mbps = Number((offset / (1024 * 1024) / elapsedSec).toFixed(2));
+              const sentSoFar = offset;
+              setFeed((prev) =>
+                prev.map((item) =>
+                  item.id === transferId
+                    ? {
+                        ...item,
+                        receivedBytes: sentSoFar,
+                        progress: pct,
+                        speedMbps: mbps,
+                      }
+                    : item
+                )
+              );
+            }
           }
 
           const endRaw = JSON.stringify({
             type: "file-end",
             transferId,
           } satisfies LiveWireMessage);
-          await Promise.all(
+          await Promise.allSettled(
             channels.map((ch) => enqueueChannelSend(ch, endRaw))
           );
         }
 
-        // 2. Deliver to any NAT-relayed peers via E2EE small image or Vercel Blob link
-        if (useRelay) {
-          if (kind === "image" && file.size <= MAX_INLINE_RELAY_IMAGE_BYTES) {
-            const dataUrl = await fileToDataUrl(file);
-            await postEncryptedRelay(
+        // 2. For NAT-relayed peers: ONLY small inline images auto-relay (0 Blob storage used!)
+        let inlineRelayed = false;
+        if (relayPendingCount > 0 && kind === "image" && file.size <= MAX_INLINE_RELAY_IMAGE_BYTES) {
+          const dataUrl = await fileToDataUrl(file);
+          await postEncryptedRelay(
+            transferId,
+            {
+              kind: "image",
               transferId,
-              {
-                kind: "image",
-                transferId,
-                dataUrl,
-                fileName: file.name,
-                mimeType,
-                sizeBytes: file.size,
-              },
-              now
-            );
-          } else if (storage?.fileBackend === "blob") {
-            const remoteUrl = await uploadRelayBlobFile(file, kind, (pct) => {
-              setFeed((prev) =>
-                prev.map((item) =>
-                  item.id === transferId ? { ...item, progress: pct } : item
-                )
-              );
-            });
-
-            await postEncryptedRelay(
-              transferId,
-              {
-                kind: "file-link",
-                transferId,
-                url: remoteUrl,
-                fileName: file.name,
-                mimeType,
-                sizeBytes: file.size,
-              },
-              now
-            );
-          } else {
-            throw new Error(
-              "Direct P2P is unavailable for large files on this NAT network unless Vercel Blob is enabled. Try the Send tab."
-            );
-          }
+              dataUrl,
+              fileName: file.name,
+              mimeType,
+              sizeBytes: file.size,
+            },
+            now
+          );
+          inlineRelayed = true;
         }
 
         const totalSec = Math.max(0.05, (Date.now() - startTime) / 1000);
         const finalMbps = Number((file.size / (1024 * 1024) / totalSec).toFixed(2));
+
+        // 3. Large files never auto-upload to Blob. Offer opt-in Cloud Link only if any peer is on Relay.
+        const needsOptInCloud = relayPendingCount > 0 && !inlineRelayed;
+        if (needsOptInCloud) {
+          localFilesRef.current.set(transferId, file);
+        }
+
+        const canCloudShare = needsOptInCloud && storage?.fileBackend === "blob";
+        const note = needsOptInCloud
+          ? channels.length > 0
+            ? `Sent via P2P to ${channels.length} device(s). ${relayPendingCount} Relay peer(s) skipped.`
+            : "Direct P2P not connected (strict NAT). Click Retry P2P on the peer or use Cloud Link / Send tab."
+          : undefined;
 
         setFeed((prev) =>
           prev.map((item) =>
@@ -1754,9 +1591,12 @@ export function LivePanel({
               ? {
                   ...item,
                   receivedBytes: file.size,
-                  progress: 100,
-                  speedMbps: finalMbps,
-                  status: "complete",
+                  progress: channels.length > 0 || inlineRelayed ? 100 : 0,
+                  speedMbps: channels.length > 0 ? finalMbps : undefined,
+                  status:
+                    channels.length > 0 || inlineRelayed ? "complete" : "failed",
+                  canCloudShare,
+                  note,
                 }
               : item
           )
@@ -1770,7 +1610,7 @@ export function LivePanel({
         setError(err instanceof Error ? err.message : "File transfer failed.");
       }
     },
-    [enqueueChannelSend, postEncryptedRelay, storage?.fileBackend, uploadRelayBlobFile]
+    [enqueueChannelSend, postEncryptedRelay, storage?.fileBackend]
   );
 
   // Support Ctrl+V image paste directly into the Live room
@@ -1850,19 +1690,6 @@ export function LivePanel({
     anchor.remove();
   };
 
-  const disconnectHostPeer = (peerId: string) => {
-    const rec = hostPeersRef.current.get(peerId);
-    if (!rec) return;
-    try {
-      rec.channel?.close();
-    } catch {}
-    try {
-      rec.pc.close();
-    } catch {}
-    hostPeersRef.current.delete(peerId);
-    syncHostPeerList();
-  };
-
   if (phase === "idle" || phase === "joining") {
     return (
       <div className="space-y-4">
@@ -1873,7 +1700,7 @@ export function LivePanel({
                 Live Device-to-Device Channel
               </h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Direct WebRTC P2P encrypted transfer — with automatic E2EE relay fallback if a friend&apos;s network blocks P2P.
+                Direct full-mesh WebRTC P2P transfer — streams straight between devices using zero Redis or Blob storage.
               </p>
             </div>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent-hover">
@@ -1990,10 +1817,32 @@ export function LivePanel({
     );
   }
 
-  const openCount = peers.filter((p) => p.state === "connected").length;
-  const usingRelay =
-    (phase === "guest" && transportMode === "relay") ||
-    peers.some((p) => p.transport === "relay");
+  const p2pPeers = peers.filter(
+    (p) => p.state === "connected" && p.transport === "p2p"
+  ).length;
+  const relayPeers = peers.filter((p) => p.transport === "relay").length;
+  const connectingPeers = peers.filter((p) => p.state === "connecting").length;
+  const totalConnected = peers.length;
+
+  let statusLabel = "Waiting for devices";
+  if (totalConnected > 0) {
+    if (p2pPeers > 0 && relayPeers === 0 && connectingPeers === 0) {
+      statusLabel = `P2P Connected (${totalConnected + 1} devices)`;
+    } else if (p2pPeers > 0 && relayPeers > 0) {
+      statusLabel = `${p2pPeers} P2P · ${relayPeers} Relay (${totalConnected + 1} devices)`;
+    } else if (relayPeers > 0 && p2pPeers === 0) {
+      statusLabel = `Connected (${totalConnected + 1} devices · E2EE Relay)`;
+    } else {
+      statusLabel = `Connecting P2P (${totalConnected + 1} devices)...`;
+    }
+  }
+
+  let shieldLabel = "DTLS Mesh P2P · Zero Storage";
+  if (relayPeers > 0 && p2pPeers === 0) {
+    shieldLabel = "AES-256-GCM Relay (NAT)";
+  } else if (relayPeers > 0 && p2pPeers > 0) {
+    shieldLabel = "Mesh P2P + E2EE Relay";
+  }
 
   return (
     <div className="space-y-4">
@@ -2004,21 +1853,11 @@ export function LivePanel({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-success-soft px-2.5 py-1 text-xs font-medium text-success">
                 <span className="h-2 w-2 rounded-full bg-success" />
-                <span>
-                  {openCount > 0
-                    ? usingRelay
-                      ? `Connected (${openCount + 1} devices · E2EE Relay)`
-                      : `P2P Connected (${openCount + 1} devices)`
-                    : phase === "host"
-                    ? "Waiting for devices"
-                    : "Connected"}
-                </span>
+                <span>{statusLabel}</span>
               </span>
               <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-1 text-xs font-medium text-ink-muted">
                 <ShieldCheck className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                <span>
-                  {usingRelay ? "AES-256-GCM Relay (NAT)" : "DTLS P2P · Zero Storage"}
-                </span>
+                <span>{shieldLabel}</span>
               </span>
             </div>
 
@@ -2086,20 +1925,30 @@ export function LivePanel({
                 key={peer.peerId}
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-0.5 text-xs font-medium text-ink"
               >
+                {peer.state === "connecting" ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-accent" />
+                ) : peer.transport === "p2p" ? (
+                  <span className="h-2 w-2 rounded-full bg-success" title="Direct P2P" />
+                ) : (
+                  <span className="h-2 w-2 rounded-full bg-amber-500" title="Relay fallback" />
+                )}
                 <span>{peer.deviceName}</span>
-                {peer.transport === "relay" && (
-                  <span className="text-[10px] text-ink-subtle">(Relay)</span>
-                )}
-                {phase === "host" && peer.transport !== "relay" && (
-                  <button
-                    type="button"
-                    onClick={() => disconnectHostPeer(peer.peerId)}
-                    aria-label={`Disconnect ${peer.deviceName}`}
-                    className="ml-0.5 text-ink-subtle hover:text-danger cursor-pointer"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
+                {peer.state === "connecting" ? (
+                  <span className="text-[10px] text-ink-subtle">(P2P...)</span>
+                ) : peer.transport === "relay" ? (
+                  <>
+                    <span className="text-[10px] text-ink-subtle">(Relay)</span>
+                    <button
+                      type="button"
+                      onClick={() => retryPeerP2p(peer.peerId)}
+                      title="Retry direct P2P handshake"
+                      aria-label={`Retry direct P2P with ${peer.deviceName}`}
+                      className="ml-0.5 text-accent hover:text-accent-hover cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                    </button>
+                  </>
+                ) : null}
               </span>
             ))}
           </div>
@@ -2135,6 +1984,13 @@ export function LivePanel({
             </button>
           </div>
         </div>
+
+        {relayPeers > 0 && !turnEnabled && (
+          <p className="mt-2.5 text-[11px] text-ink-muted">
+            One or more devices are on Relay due to strict NAT. Text &amp; small images work over E2EE Relay; click{" "}
+            <span className="font-medium text-ink">Retry P2P</span> or configure a free TURN server for direct large-file streaming with 0 Blob usage.
+          </p>
+        )}
       </div>
 
       {/* Live Composer */}
@@ -2177,7 +2033,7 @@ export function LivePanel({
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={!composerText.trim() || openCount === 0}
+            disabled={!composerText.trim() || totalConnected === 0}
             onClick={() => void sendLiveText(composerText)}
             className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50 cursor-pointer"
           >
@@ -2187,7 +2043,7 @@ export function LivePanel({
 
           <button
             type="button"
-            disabled={openCount === 0}
+            disabled={totalConnected === 0}
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-elevated px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:bg-surface-muted disabled:opacity-50 cursor-pointer"
           >
@@ -2198,7 +2054,7 @@ export function LivePanel({
           {supportsClipboardRead && (
             <button
               type="button"
-              disabled={openCount === 0}
+              disabled={totalConnected === 0}
               onClick={handleSendClipboard}
               className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-elevated px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:bg-surface-muted disabled:opacity-50 cursor-pointer"
             >
@@ -2213,9 +2069,9 @@ export function LivePanel({
       <div className="space-y-3">
         {feed.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-surface-elevated p-6 text-center text-xs text-ink-subtle">
-            {openCount === 0
+            {totalConnected === 0
               ? "Scan the QR code or enter the 6-digit code on another device to connect."
-              : "Connected! Anything you send here streams straight to the other devices."}
+              : "Connected! Anything you send here streams directly peer-to-peer with zero Blob storage."}
           </div>
         ) : (
           feed.map((item) => {
@@ -2266,21 +2122,38 @@ export function LivePanel({
                         />
                       </div>
                     )}
-                    <div className="flex items-center justify-between gap-2 text-xs text-ink-muted tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted tabular-nums">
                       <span className="truncate">
                         {item.fileName} · {formatBytes(item.sizeBytes || 0)}
                         {item.speedMbps ? ` · ${item.speedMbps} MB/s` : ""}
                       </span>
-                      {downloadHref && item.status === "complete" && (
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadFeedItem(item)}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1 text-xs font-medium text-white hover:bg-accent-hover cursor-pointer"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>Download</span>
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {item.canCloudShare && (
+                          <button
+                            type="button"
+                            disabled={item.cloudSharing}
+                            onClick={() => void shareItemViaCloud(item.id)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-muted disabled:opacity-50 cursor-pointer"
+                          >
+                            {item.cloudSharing ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <CloudUpload className="h-3.5 w-3.5 text-accent" />
+                            )}
+                            <span>Share via Blob (uses storage)</span>
+                          </button>
+                        )}
+                        {downloadHref && item.status === "complete" && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadFeedItem(item)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1 text-xs font-medium text-white hover:bg-accent-hover cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Download</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {item.note && (
                       <p
@@ -2317,22 +2190,47 @@ export function LivePanel({
                               : ""}
                             {formatBytes(item.sizeBytes || 0)}
                             {item.speedMbps ? ` · ${item.speedMbps} MB/s` : ""}
-                            {item.note ? ` · ${item.note}` : ""}
                           </p>
                         </div>
                       </div>
 
-                      {downloadHref && item.status === "complete" && (
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadFeedItem(item)}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover cursor-pointer"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>Download</span>
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {item.canCloudShare && (
+                          <button
+                            type="button"
+                            disabled={item.cloudSharing}
+                            onClick={() => void shareItemViaCloud(item.id)}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-elevated px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-surface-muted disabled:opacity-50 cursor-pointer"
+                          >
+                            {item.cloudSharing ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <CloudUpload className="h-3.5 w-3.5 text-accent" />
+                            )}
+                            <span>Share via Blob (uses storage)</span>
+                          </button>
+                        )}
+                        {downloadHref && item.status === "complete" && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadFeedItem(item)}
+                            className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Download</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {item.note && (
+                      <p
+                        className={`text-[11px] ${
+                          item.status === "failed" ? "text-danger" : "text-ink-muted"
+                        }`}
+                      >
+                        {item.note}
+                      </p>
+                    )}
                     {item.status === "transferring" && (
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
                         <div

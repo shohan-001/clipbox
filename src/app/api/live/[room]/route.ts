@@ -4,9 +4,13 @@ import {
   consumeGuestAnswer,
   consumeHostOffers,
   getLiveRoom,
+  joinMeshRoom,
   joinRelayRoom,
+  leaveMeshRoom,
+  pollMeshRoom,
   pollRelayRoom,
   postRelayMessage,
+  pushMeshSignal,
   setLiveRoomLocked,
   submitGuestOffer,
   submitHostAnswer,
@@ -96,6 +100,34 @@ export async function GET(
     );
   }
 
+  if (role === "mesh") {
+    const peerId = request.nextUrl.searchParams.get("peerId") || "";
+    if (!PEER_ID_PATTERN.test(peerId)) {
+      return NextResponse.json({ error: "Invalid peerId." }, { status: 400 });
+    }
+    const token =
+      request.headers.get("x-host-token") ||
+      request.nextUrl.searchParams.get("token") ||
+      undefined;
+    const result = await pollMeshRoom(room, peerId, sinceSeq, token);
+    if (!result.ok) {
+      return NextResponse.json(
+        { error: "Live room not found or expired." },
+        { status: 404 }
+      );
+    }
+    return NextResponse.json(
+      {
+        locked: result.locked,
+        hostName: result.hostName,
+        peers: result.peers,
+        signals: result.signals,
+        messages: result.messages,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
   const meta = await getLiveRoom(room);
   if (!meta) {
     return NextResponse.json({ error: "Live room not found or expired." }, { status: 404 });
@@ -128,6 +160,9 @@ export async function POST(
     iv?: string;
     ciphertext?: string;
     timestamp?: number;
+    to?: string;
+    kind?: string;
+    candidates?: Array<Record<string, unknown>>;
   } | null;
 
   if (!body || typeof body.action !== "string") {
@@ -300,6 +335,125 @@ export async function POST(
       { ok: true, seq: res.seq },
       { headers: { "Cache-Control": "no-store" } }
     );
+  }
+
+  if (body.action === "mesh-join") {
+    if (typeof body.peerId !== "string" || !PEER_ID_PATTERN.test(body.peerId)) {
+      return NextResponse.json({ error: "Invalid peerId." }, { status: 400 });
+    }
+    const deviceName =
+      typeof body.deviceName === "string" && body.deviceName.trim()
+        ? body.deviceName.trim().slice(0, 40)
+        : "Device";
+    const res = await joinMeshRoom(
+      room,
+      body.peerId,
+      deviceName,
+      typeof body.hostToken === "string" ? body.hostToken : undefined
+    );
+    if (!res.ok) {
+      return NextResponse.json(
+        {
+          error:
+            res.status === 423
+              ? "This live room is locked by the host."
+              : "Live room not found or expired.",
+        },
+        { status: res.status }
+      );
+    }
+    return NextResponse.json(
+      {
+        isHost: res.isHost,
+        hostName: res.hostName,
+        roomSecret: res.roomSecret,
+        locked: res.locked,
+        peers: res.peers,
+        messages: res.messages,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (body.action === "mesh-signal") {
+    if (
+      typeof body.peerId !== "string" ||
+      !PEER_ID_PATTERN.test(body.peerId) ||
+      typeof body.to !== "string" ||
+      !PEER_ID_PATTERN.test(body.to) ||
+      body.peerId === body.to ||
+      (body.kind !== "offer" &&
+        body.kind !== "answer" &&
+        body.kind !== "candidates")
+    ) {
+      return NextResponse.json({ error: "Invalid mesh signal." }, { status: 400 });
+    }
+
+    if (body.kind === "offer" || body.kind === "answer") {
+      if (
+        typeof body.sdp !== "string" ||
+        body.sdp.length === 0 ||
+        body.sdp.length > MAX_SDP_LENGTH
+      ) {
+        return NextResponse.json({ error: "Invalid SDP payload." }, { status: 400 });
+      }
+    } else {
+      if (
+        !Array.isArray(body.candidates) ||
+        body.candidates.length === 0 ||
+        body.candidates.length > 32
+      ) {
+        return NextResponse.json(
+          { error: "Invalid ICE candidates batch." },
+          { status: 400 }
+        );
+      }
+      const serializedLen = JSON.stringify(body.candidates).length;
+      if (serializedLen > 24_000) {
+        return NextResponse.json(
+          { error: "ICE candidates payload too large." },
+          { status: 400 }
+        );
+      }
+    }
+
+    const fromName =
+      typeof body.deviceName === "string" && body.deviceName.trim()
+        ? body.deviceName.trim().slice(0, 40)
+        : "Device";
+
+    const res = await pushMeshSignal(
+      room,
+      {
+        id:
+          typeof body.id === "string" && body.id
+            ? body.id.slice(0, 64)
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        from: body.peerId,
+        fromName,
+        to: body.to,
+        kind: body.kind,
+        sdp: body.sdp,
+        candidates: body.candidates,
+        createdAt: Date.now(),
+      },
+      typeof body.hostToken === "string" ? body.hostToken : undefined
+    );
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: res.status === 404 ? "Room not found." : "Unauthorized peer." },
+        { status: res.status }
+      );
+    }
+    return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (body.action === "mesh-leave") {
+    if (typeof body.peerId !== "string" || !PEER_ID_PATTERN.test(body.peerId)) {
+      return NextResponse.json({ error: "Invalid peerId." }, { status: 400 });
+    }
+    await leaveMeshRoom(room, body.peerId);
+    return NextResponse.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
   }
 
   return NextResponse.json({ error: "Unsupported signaling action." }, { status: 400 });

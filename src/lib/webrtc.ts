@@ -1,6 +1,7 @@
 export const RTC_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun2.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
 
@@ -95,21 +96,39 @@ export interface LiveFeedItem {
   objectUrl?: string;
   remoteUrl?: string;
   note?: string;
+  p2pCount?: number;
+  relayPendingCount?: number;
+  canCloudShare?: boolean;
+  cloudSharing?: boolean;
   status: "transferring" | "complete" | "failed";
 }
 
-export async function fetchIceServers(): Promise<RTCIceServer[]> {
+export async function fetchIceConfig(): Promise<{
+  iceServers: RTCIceServer[];
+  turnEnabled: boolean;
+}> {
   try {
     const res = await fetch("/api/live/ice", { cache: "no-store" });
-    if (!res.ok) return RTC_ICE_SERVERS;
-    const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+    if (!res.ok) return { iceServers: RTC_ICE_SERVERS, turnEnabled: false };
+    const data = (await res.json()) as {
+      iceServers?: RTCIceServer[];
+      turnEnabled?: boolean;
+    };
     if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-      return data.iceServers;
+      return {
+        iceServers: data.iceServers,
+        turnEnabled: Boolean(data.turnEnabled),
+      };
     }
-    return RTC_ICE_SERVERS;
+    return { iceServers: RTC_ICE_SERVERS, turnEnabled: false };
   } catch {
-    return RTC_ICE_SERVERS;
+    return { iceServers: RTC_ICE_SERVERS, turnEnabled: false };
   }
+}
+
+export async function fetchIceServers(): Promise<RTCIceServer[]> {
+  const { iceServers } = await fetchIceConfig();
+  return iceServers;
 }
 
 export function detectDeviceName(): string {
@@ -209,16 +228,16 @@ export function encodeBinaryChunk(
 
 export function decodeBinaryChunk(
   buffer: ArrayBuffer
-): { transferId: string; chunk: Uint8Array } | null {
+): { transferId: string; chunk: ArrayBuffer } | null {
   if (buffer.byteLength <= HEADER_BYTES) return null;
-  const view = new Uint8Array(buffer);
+  const headerView = new Uint8Array(buffer, 0, HEADER_BYTES);
   let transferId = "";
   for (let i = 0; i < HEADER_BYTES; i++) {
-    transferId += String.fromCharCode(view[i]);
+    transferId += String.fromCharCode(headerView[i]);
   }
   return {
     transferId: transferId.trim(),
-    chunk: view.subarray(HEADER_BYTES),
+    chunk: buffer.slice(HEADER_BYTES),
   };
 }
 
@@ -230,12 +249,13 @@ export async function sendChannelWithBackpressure(
     throw new Error("Peer channel is not open.");
   }
 
-  channel.bufferedAmountLowThreshold = 256 * 1024;
-  if (channel.bufferedAmount > 1024 * 1024) {
+  channel.bufferedAmountLowThreshold = 512 * 1024;
+  if (channel.bufferedAmount > 4 * 1024 * 1024) {
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
         channel.removeEventListener("bufferedamountlow", onLow);
         channel.removeEventListener("close", onClose);
+        channel.removeEventListener("error", onClose);
       };
       const onLow = () => {
         cleanup();
@@ -247,6 +267,7 @@ export async function sendChannelWithBackpressure(
       };
       channel.addEventListener("bufferedamountlow", onLow);
       channel.addEventListener("close", onClose);
+      channel.addEventListener("error", onClose);
     });
   }
 

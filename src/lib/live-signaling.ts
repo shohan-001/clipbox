@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import { getSharedRedisClient } from "./storage";
 
-const LIVE_ROOM_TTL_SECONDS = 120;
+const LIVE_ROOM_TTL_SECONDS = 300;
 const LIVE_ANSWER_TTL_SECONDS = 60;
 const LIVE_RELAY_TTL_SECONDS = 180;
+const LIVE_SIGNAL_TTL_SECONDS = 60;
 const MAX_PENDING_OFFERS = 12;
 const MAX_RELAY_MESSAGES = 40;
+const MAX_MESH_SIGNALS = 80;
 const RELAY_PEER_STALE_MS = 25_000;
 
 export interface LiveRoomMeta {
@@ -49,12 +51,32 @@ export interface EncryptedRelayMessage {
   timestamp: number;
 }
 
+export interface MeshPeer {
+  peerId: string;
+  deviceName: string;
+  isHost: boolean;
+  lastSeen: number;
+}
+
+export interface MeshSignal {
+  id: string;
+  from: string;
+  fromName: string;
+  to: string;
+  kind: "offer" | "answer" | "candidates";
+  sdp?: string;
+  candidates?: Array<Record<string, unknown>>;
+  createdAt: number;
+}
+
 interface LiveMemoryStore {
   rooms: Map<string, LiveRoomMeta>;
   offers: Map<string, PendingOffer[]>;
   answers: Map<string, PendingAnswer>;
   relayPeers: Map<string, RelayPeer[]>;
   relayMessages: Map<string, EncryptedRelayMessage[]>;
+  meshPeers: Map<string, MeshPeer[]>;
+  meshSignals: Map<string, { signals: MeshSignal[]; expiresAt: number }>;
 }
 
 const globalForLive = globalThis as typeof globalThis & {
@@ -69,7 +91,15 @@ function getMemoryStore(): LiveMemoryStore {
       answers: new Map(),
       relayPeers: new Map(),
       relayMessages: new Map(),
+      meshPeers: new Map(),
+      meshSignals: new Map(),
     };
+  }
+  if (!globalForLive.__liveRoomMemoryStore.meshPeers) {
+    globalForLive.__liveRoomMemoryStore.meshPeers = new Map();
+  }
+  if (!globalForLive.__liveRoomMemoryStore.meshSignals) {
+    globalForLive.__liveRoomMemoryStore.meshSignals = new Map();
   }
   return globalForLive.__liveRoomMemoryStore;
 }
@@ -82,11 +112,17 @@ function pruneMemoryStore(store: LiveMemoryStore): void {
       store.offers.delete(room);
       store.relayPeers.delete(room);
       store.relayMessages.delete(room);
+      store.meshPeers.delete(room);
     }
   }
   for (const [key, ans] of store.answers.entries()) {
     if ((ans.expiresAt ?? 0) <= now) {
       store.answers.delete(key);
+    }
+  }
+  for (const [key, box] of store.meshSignals.entries()) {
+    if (box.expiresAt <= now) {
+      store.meshSignals.delete(key);
     }
   }
 }
@@ -109,6 +145,14 @@ function relayPeersKey(room: string): string {
 
 function relayMessagesKey(room: string): string {
   return `live:${room}:relay-msgs`;
+}
+
+function meshPeersKey(room: string): string {
+  return `live:${room}:mesh-peers`;
+}
+
+function meshSignalsKey(room: string, peerId: string): string {
+  return `live:${room}:signals:${peerId}`;
 }
 
 function tokensMatch(a: string, b: string): boolean {
@@ -231,7 +275,8 @@ export async function closeLiveRoom(
       metaKey(room),
       offersKey(room),
       relayPeersKey(room),
-      relayMessagesKey(room)
+      relayMessagesKey(room),
+      meshPeersKey(room)
     );
   } else {
     const store = getMemoryStore();
@@ -239,6 +284,7 @@ export async function closeLiveRoom(
     store.offers.delete(room);
     store.relayPeers.delete(room);
     store.relayMessages.delete(room);
+    store.meshPeers.delete(room);
   }
   return { ok: true, status: 200 };
 }
@@ -283,6 +329,17 @@ async function readActiveRelayPeers(room: string): Promise<RelayPeer[]> {
   }
   const store = getMemoryStore();
   return (store.relayPeers.get(room) ?? []).filter((p) => p.lastSeen > cutoff);
+}
+
+async function readActiveMeshPeers(room: string): Promise<MeshPeer[]> {
+  const cutoff = Date.now() - RELAY_PEER_STALE_MS;
+  const redis = getSharedRedisClient();
+  if (redis) {
+    const list = (await redis.get<MeshPeer[]>(meshPeersKey(room))) ?? [];
+    return list.filter((p) => p.lastSeen > cutoff);
+  }
+  const store = getMemoryStore();
+  return (store.meshPeers.get(room) ?? []).filter((p) => p.lastSeen > cutoff);
 }
 
 async function readRelayMessages(room: string): Promise<EncryptedRelayMessage[]> {
@@ -469,8 +526,14 @@ export async function postRelayMessage(
 
   const isHost = Boolean(hostToken && tokensMatch(meta.hostToken, hostToken));
   if (!isHost) {
-    const activePeers = await readActiveRelayPeers(room);
-    if (!activePeers.some((p) => p.peerId === peerId)) {
+    const [activeRelay, activeMesh] = await Promise.all([
+      readActiveRelayPeers(room),
+      readActiveMeshPeers(room),
+    ]);
+    if (
+      !activeRelay.some((p) => p.peerId === peerId) &&
+      !activeMesh.some((p) => p.peerId === peerId)
+    ) {
       return { ok: false, status: 401 };
     }
   }
@@ -535,6 +598,210 @@ export async function pollRelayRoom(
     locked: meta.locked,
     hostName: meta.hostName,
     peers: activePeers,
+    messages,
+  };
+}
+
+export async function joinMeshRoom(
+  room: string,
+  peerId: string,
+  deviceName: string,
+  hostToken?: string
+): Promise<
+  | {
+      ok: true;
+      isHost: boolean;
+      hostName: string;
+      roomSecret: string;
+      locked: boolean;
+      peers: MeshPeer[];
+      messages: EncryptedRelayMessage[];
+    }
+  | { ok: false; status: 404 | 423 }
+> {
+  const meta = await getLiveRoom(room);
+  if (!meta) return { ok: false, status: 404 };
+
+  const isHost = Boolean(hostToken && tokensMatch(meta.hostToken, hostToken));
+  const activePeers = await readActiveMeshPeers(room);
+  const alreadyJoined = activePeers.some((p) => p.peerId === peerId);
+  if (meta.locked && !isHost && !alreadyJoined) {
+    return { ok: false, status: 423 };
+  }
+
+  const now = Date.now();
+  const updatedPeers = activePeers.filter((p) => p.peerId !== peerId);
+  updatedPeers.push({ peerId, deviceName, isHost, lastSeen: now });
+
+  const redis = getSharedRedisClient();
+  if (redis) {
+    await redis.set(meshPeersKey(room), updatedPeers, {
+      ex: LIVE_RELAY_TTL_SECONDS,
+    });
+    if (!meta.locked || isHost) {
+      await redis.set(
+        metaKey(room),
+        { ...meta, expiresAt: now + LIVE_ROOM_TTL_SECONDS * 1000 },
+        { ex: LIVE_ROOM_TTL_SECONDS }
+      );
+    }
+  } else {
+    const store = getMemoryStore();
+    store.meshPeers.set(room, updatedPeers);
+    if (!meta.locked || isHost) {
+      store.rooms.set(room, {
+        ...meta,
+        expiresAt: now + LIVE_ROOM_TTL_SECONDS * 1000,
+      });
+    }
+  }
+
+  const messages = await readRelayMessages(room);
+  return {
+    ok: true,
+    isHost,
+    hostName: meta.hostName,
+    roomSecret: meta.roomSecret,
+    locked: meta.locked,
+    peers: updatedPeers,
+    messages,
+  };
+}
+
+export async function leaveMeshRoom(room: string, peerId: string): Promise<void> {
+  const [meshPeers, relayPeers] = await Promise.all([
+    readActiveMeshPeers(room),
+    readActiveRelayPeers(room),
+  ]);
+  const nextMesh = meshPeers.filter((p) => p.peerId !== peerId);
+  const nextRelay = relayPeers.filter((p) => p.peerId !== peerId);
+  const sigKey = meshSignalsKey(room, peerId);
+
+  const redis = getSharedRedisClient();
+  if (redis) {
+    await Promise.all([
+      redis.set(meshPeersKey(room), nextMesh, { ex: LIVE_RELAY_TTL_SECONDS }),
+      redis.set(relayPeersKey(room), nextRelay, { ex: LIVE_RELAY_TTL_SECONDS }),
+      redis.del(sigKey),
+    ]);
+  } else {
+    const store = getMemoryStore();
+    store.meshPeers.set(room, nextMesh);
+    store.relayPeers.set(room, nextRelay);
+    store.meshSignals.delete(sigKey);
+  }
+}
+
+export async function pushMeshSignal(
+  room: string,
+  signal: MeshSignal,
+  hostToken?: string
+): Promise<{ ok: true } | { ok: false; status: 401 | 404 }> {
+  const meta = await getLiveRoom(room);
+  if (!meta) return { ok: false, status: 404 };
+
+  const isHost = Boolean(hostToken && tokensMatch(meta.hostToken, hostToken));
+  if (!isHost) {
+    const activePeers = await readActiveMeshPeers(room);
+    if (!activePeers.some((p) => p.peerId === signal.from)) {
+      return { ok: false, status: 401 };
+    }
+  }
+
+  const sigKey = meshSignalsKey(room, signal.to);
+  const redis = getSharedRedisClient();
+  if (redis) {
+    const existing = (await redis.get<MeshSignal[]>(sigKey)) ?? [];
+    const updated = [...existing, signal].slice(-MAX_MESH_SIGNALS);
+    await redis.set(sigKey, updated, { ex: LIVE_SIGNAL_TTL_SECONDS });
+  } else {
+    const store = getMemoryStore();
+    pruneMemoryStore(store);
+    const existing = store.meshSignals.get(sigKey)?.signals ?? [];
+    const updated = [...existing, signal].slice(-MAX_MESH_SIGNALS);
+    store.meshSignals.set(sigKey, {
+      signals: updated,
+      expiresAt: Date.now() + LIVE_SIGNAL_TTL_SECONDS * 1000,
+    });
+  }
+  return { ok: true };
+}
+
+export async function pollMeshRoom(
+  room: string,
+  peerId: string,
+  sinceSeq: number,
+  hostToken?: string
+): Promise<
+  | {
+      ok: true;
+      locked: boolean;
+      hostName: string;
+      peers: MeshPeer[];
+      signals: MeshSignal[];
+      messages: EncryptedRelayMessage[];
+    }
+  | { ok: false; status: 404 }
+> {
+  const meta = await getLiveRoom(room);
+  if (!meta) return { ok: false, status: 404 };
+
+  const now = Date.now();
+  const isHost = Boolean(hostToken && tokensMatch(meta.hostToken, hostToken));
+  const activePeers = await readActiveMeshPeers(room);
+  const idx = activePeers.findIndex((p) => p.peerId === peerId);
+  const sigKey = meshSignalsKey(room, peerId);
+
+  const redis = getSharedRedisClient();
+  let signals: MeshSignal[] = [];
+
+  if (redis) {
+    if (idx >= 0) {
+      activePeers[idx] = { ...activePeers[idx], lastSeen: now };
+      await redis.set(meshPeersKey(room), activePeers, {
+        ex: LIVE_RELAY_TTL_SECONDS,
+      });
+    }
+    if (isHost) {
+      await redis.set(
+        metaKey(room),
+        { ...meta, expiresAt: now + LIVE_ROOM_TTL_SECONDS * 1000 },
+        { ex: LIVE_ROOM_TTL_SECONDS }
+      );
+    }
+    signals = (await redis.get<MeshSignal[]>(sigKey)) ?? [];
+    if (signals.length > 0) {
+      await redis.del(sigKey);
+    }
+  } else {
+    const store = getMemoryStore();
+    pruneMemoryStore(store);
+    if (idx >= 0) {
+      activePeers[idx] = { ...activePeers[idx], lastSeen: now };
+      store.meshPeers.set(room, activePeers);
+    }
+    if (isHost) {
+      store.rooms.set(room, {
+        ...meta,
+        expiresAt: now + LIVE_ROOM_TTL_SECONDS * 1000,
+      });
+    }
+    const box = store.meshSignals.get(sigKey);
+    signals = box?.signals ?? [];
+    if (signals.length > 0) {
+      store.meshSignals.delete(sigKey);
+    }
+  }
+
+  const allMessages = await readRelayMessages(room);
+  const messages = allMessages.filter((m) => m.seq > sinceSeq);
+
+  return {
+    ok: true,
+    locked: meta.locked,
+    hostName: meta.hostName,
+    peers: activePeers,
+    signals,
     messages,
   };
 }
