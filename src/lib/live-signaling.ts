@@ -805,3 +805,25 @@ export async function pollMeshRoom(
     messages,
   };
 }
+
+export async function isAuthorizedRoomPeer(
+  room: string,
+  peerId: string,
+  hostToken?: string
+): Promise<boolean> {
+  const meta = await getLiveRoom(room);
+  if (!meta) return false;
+
+  if (hostToken && tokensMatch(meta.hostToken, hostToken)) {
+    return true;
+  }
+
+  const [meshPeers, relayPeers] = await Promise.all([
+    readActiveMeshPeers(room),
+    readActiveRelayPeers(room),
+  ]);
+  return (
+    meshPeers.some((p) => p.peerId === peerId) ||
+    relayPeers.some((p) => p.peerId === peerId)
+  );
+}

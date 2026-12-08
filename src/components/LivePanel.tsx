@@ -261,6 +261,7 @@ export function LivePanel({
       closeMeshConnection(conn);
     }
     meshPeersRef.current.clear();
+    iceConfigRef.current = null;
     incomingRef.current.clear();
     localFilesRef.current.clear();
     channelQueuesRef.current.clear();
@@ -370,7 +371,17 @@ export function LivePanel({
 
   const getIceConfig = useCallback(async () => {
     if (iceConfigRef.current) return iceConfigRef.current;
-    const cfg = await fetchIceConfig();
+    const room = roomCodeRef.current;
+    const cfg = await fetchIceConfig(
+      room
+        ? {
+            room,
+            peerId: selfIdRef.current,
+            hostToken:
+              phaseRef.current === "host" ? hostTokenRef.current : undefined,
+          }
+        : undefined
+    );
     iceConfigRef.current = cfg;
     setTurnEnabled(cfg.turnEnabled);
     return cfg;

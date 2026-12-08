@@ -103,12 +103,28 @@ export interface LiveFeedItem {
   status: "transferring" | "complete" | "failed";
 }
 
-export async function fetchIceConfig(): Promise<{
+export async function fetchIceConfig(auth?: {
+  room: string;
+  peerId: string;
+  hostToken?: string;
+}): Promise<{
   iceServers: RTCIceServer[];
   turnEnabled: boolean;
 }> {
   try {
-    const res = await fetch("/api/live/ice", { cache: "no-store" });
+    const res =
+      auth?.room && auth?.peerId
+        ? await fetch("/api/live/ice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            cache: "no-store",
+            body: JSON.stringify({
+              room: auth.room,
+              peerId: auth.peerId,
+              hostToken: auth.hostToken,
+            }),
+          })
+        : await fetch("/api/live/ice", { cache: "no-store" });
     if (!res.ok) return { iceServers: RTC_ICE_SERVERS, turnEnabled: false };
     const data = (await res.json()) as {
       iceServers?: RTCIceServer[];
