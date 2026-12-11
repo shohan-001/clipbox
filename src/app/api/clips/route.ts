@@ -5,6 +5,7 @@ import {
   verifyPow,
 } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
+import { inferMimeType } from "@/lib/mime";
 import {
   deleteR2Object,
   headR2Object,
@@ -119,7 +120,7 @@ export async function POST(request: Request) {
       }
 
       fileName = sanitizeFileName(uploaded.name || (kind === "image" ? "image.png" : "file.bin"));
-      mimeType = uploaded.type || "application/octet-stream";
+      mimeType = inferMimeType(fileName, uploaded.type);
       fileBytes = new Uint8Array(await uploaded.arrayBuffer());
     } else {
       const body = (await request.json().catch(() => null)) as {
@@ -170,10 +171,10 @@ export async function POST(request: Request) {
         fileName = sanitizeFileName(
           typeof body.fileName === "string" ? body.fileName : "file"
         );
-        mimeType =
-          typeof body.mimeType === "string" && body.mimeType.trim()
-            ? body.mimeType.trim()
-            : "application/octet-stream";
+        mimeType = inferMimeType(
+          fileName,
+          typeof body.mimeType === "string" ? body.mimeType : undefined
+        );
 
         if (kind === "image" && !mimeType.startsWith("image/")) {
           return NextResponse.json(
@@ -252,10 +253,10 @@ export async function POST(request: Request) {
         fileName = sanitizeFileName(
           typeof body.fileName === "string" ? body.fileName : "file"
         );
-        mimeType =
-          typeof body.mimeType === "string" && body.mimeType.trim()
-            ? body.mimeType.trim()
-            : "application/octet-stream";
+        mimeType = inferMimeType(
+          fileName,
+          typeof body.mimeType === "string" ? body.mimeType : undefined
+        );
 
         if (kind === "image" && !mimeType.startsWith("image/")) {
           return NextResponse.json(

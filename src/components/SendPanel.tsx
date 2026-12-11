@@ -24,6 +24,7 @@ import {
   solvePow,
 } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
+import { createBlobUploadPath, inferMimeType } from "@/lib/mime";
 import type { ClipKind, CreateClipResponse, StorageStatus } from "@/lib/types";
 
 function formatBytes(bytes: number): string {
@@ -127,7 +128,10 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
   const attachBinaryFile = useCallback(
     (file: File, targetMode: "image" | "file") => {
       setError(null);
-      if (targetMode === "image" && !file.type.startsWith("image/")) {
+      if (
+        targetMode === "image" &&
+        !inferMimeType(file.name, file.type).startsWith("image/")
+      ) {
         setError("Please select an image file (PNG, JPG, WebP, or GIF).");
         return;
       }
@@ -221,7 +225,7 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
     setUploadProgress(null);
     setError(null);
     try {
-      const mime = fileToSend.type || "application/octet-stream";
+      const mime = inferMimeType(fileToSend.name, fileToSend.type);
 
       if (storage?.fileBackend === "r2") {
         setUploadLabel("Uploading directly to R2...");
@@ -299,27 +303,26 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
             )
           : undefined;
 
-        const safeName =
-          (fileToSend.name.split(/[/\\]/).pop() || "file")
-            .replace(/[^a-zA-Z0-9._-]/g, "_")
-            .slice(0, 120) || "file";
-
-        const blob = await uploadToVercelBlob(`clips/u/${safeName}`, fileToSend, {
-          access: storage.blobAccess ?? "private",
-          handleUploadUrl: "/api/clips/blob",
-          contentType: mime,
-          multipart: fileToSend.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
-          clientPayload: JSON.stringify({
-            kind,
-            fileName: fileToSend.name,
-            mimeType: mime,
-            sizeBytes: fileToSend.size,
-            pow: blobPow,
-          }),
-          onUploadProgress: ({ percentage }) => {
-            setUploadProgress(Math.min(100, Math.round(percentage)));
-          },
-        });
+        const blob = await uploadToVercelBlob(
+          createBlobUploadPath(fileToSend.name),
+          fileToSend,
+          {
+            access: storage.blobAccess ?? "private",
+            handleUploadUrl: "/api/clips/blob",
+            contentType: mime,
+            multipart: fileToSend.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
+            clientPayload: JSON.stringify({
+              kind,
+              fileName: fileToSend.name,
+              mimeType: mime,
+              sizeBytes: fileToSend.size,
+              pow: blobPow,
+            }),
+            onUploadProgress: ({ percentage }) => {
+              setUploadProgress(Math.min(100, Math.round(percentage)));
+            },
+          }
+        );
 
         const completePow = CLIPBOARD_CONFIG.antiAbuse.enablePow
           ? await solvePow(

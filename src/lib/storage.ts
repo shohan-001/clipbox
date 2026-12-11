@@ -10,6 +10,7 @@ import {
   put,
 } from "@vercel/blob";
 import { CLIPBOARD_CONFIG } from "./config";
+import { inferMimeType } from "./mime";
 import { deleteR2Object, isR2Configured, sanitizeFileName } from "./r2";
 import type { BlobAccessMode, FileBackend, StorageStatus, StoredClip } from "./types";
 
@@ -234,12 +235,17 @@ export async function uploadBlobPayload(
 }> {
   const safeName = sanitizeFileName(fileName);
   const access = getBlobAccess();
-  const blob = await put(`clips/${code}/${safeName}`, Buffer.from(bytes), {
-    access,
-    contentType: mimeType || "application/octet-stream",
-    addRandomSuffix: true,
-    ...getBlobCommandOptions(),
-  });
+  const resolvedMime = inferMimeType(fileName, mimeType);
+  const blob = await put(
+    `clips/${code}/${crypto.randomUUID()}/${safeName}`,
+    Buffer.from(bytes),
+    {
+      access,
+      contentType: resolvedMime,
+      addRandomSuffix: false,
+      ...getBlobCommandOptions(),
+    }
+  );
   return {
     url: blob.url,
     downloadUrl: blob.downloadUrl,

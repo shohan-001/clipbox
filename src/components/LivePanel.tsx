@@ -40,6 +40,7 @@ import {
   deriveRoomKey,
   encryptRelayPayload,
 } from "@/lib/live-crypto";
+import { createBlobUploadPath, inferMimeType } from "@/lib/mime";
 import type { StorageStatus } from "@/lib/types";
 import {
   createClientId,
@@ -425,34 +426,34 @@ export function LivePanel({
       kind: "image" | "file",
       onProgress?: (pct: number) => void
     ): Promise<string> => {
-      const mimeType = file.type || "application/octet-stream";
+      const mimeType = inferMimeType(file.name, file.type);
       const blobPow = CLIPBOARD_CONFIG.antiAbuse.enablePow
         ? await solvePow(
             await computeSha256Hex(`${kind}:${file.name}:${file.size}:${mimeType}`)
           )
         : undefined;
-      const safeName =
-        (file.name.split(/[/\\]/).pop() || "file")
-          .replace(/[^a-zA-Z0-9._-]/g, "_")
-          .slice(0, 120) || "file";
 
       const blobAccess = storage?.blobAccess ?? "private";
-      const blob = await uploadToVercelBlob(`clips/u/${safeName}`, file, {
-        access: blobAccess,
-        handleUploadUrl: "/api/clips/blob",
-        contentType: mimeType,
-        multipart: file.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
-        clientPayload: JSON.stringify({
-          kind,
-          fileName: file.name,
-          mimeType,
-          sizeBytes: file.size,
-          pow: blobPow,
-        }),
-        onUploadProgress: ({ percentage }) => {
-          onProgress?.(Math.min(99, Math.round(percentage)));
-        },
-      });
+      const blob = await uploadToVercelBlob(
+        createBlobUploadPath(file.name),
+        file,
+        {
+          access: blobAccess,
+          handleUploadUrl: "/api/clips/blob",
+          contentType: mimeType,
+          multipart: file.size > CLIPBOARD_CONFIG.blob.multipartThresholdBytes,
+          clientPayload: JSON.stringify({
+            kind,
+            fileName: file.name,
+            mimeType,
+            sizeBytes: file.size,
+            pow: blobPow,
+          }),
+          onUploadProgress: ({ percentage }) => {
+            onProgress?.(Math.min(99, Math.round(percentage)));
+          },
+        }
+      );
 
       const isPrivateBlob =
         blobAccess === "private" ||

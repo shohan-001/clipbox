@@ -152,6 +152,8 @@ export function RetrievePanel({
       if (result.kind === "image") {
         anchor.target = "_blank";
         anchor.rel = "noopener noreferrer";
+      } else {
+        anchor.download = result.fileName || "clipboard-file";
       }
       document.body.appendChild(anchor);
       anchor.click();

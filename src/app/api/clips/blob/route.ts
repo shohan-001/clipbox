@@ -36,9 +36,12 @@ export async function POST(request: Request) {
       body,
       request,
       getSignedToken: async (pathname, clientPayload) => {
-        if (!pathname.startsWith("clips/u/")) {
+        if (!pathname.startsWith("clips/u/") || pathname.includes("..")) {
           throw new Error("Invalid upload path.");
         }
+        const hasUniqueFolder = /^clips\/u\/[a-zA-Z0-9_-]{8,64}\/[^/]+$/.test(
+          pathname
+        );
 
         let parsed: {
           kind?: string;
@@ -124,7 +127,7 @@ export async function POST(request: Request) {
         return {
           token,
           urlOptions: {
-            addRandomSuffix: true,
+            addRandomSuffix: !hasUniqueFolder,
             maximumSizeInBytes: maxAllowed,
             ...(allowedContentTypes ? { allowedContentTypes } : {}),
             validUntil,
