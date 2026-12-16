@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { ArrowDownToLine, ArrowUpFromLine, Radio } from "lucide-react";
+import { setServerClockOffset } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
 import type { StorageStatus } from "@/lib/types";
 import { BrandHeader } from "./BrandHeader";
@@ -25,10 +26,15 @@ export function ClipboardApp({
 
   useEffect(() => {
     let active = true;
+    const t0 = Date.now();
     fetch("/api/health", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (active && data?.storage) {
+        if (!active) return;
+        if (typeof data?.serverTime === "number") {
+          setServerClockOffset(data.serverTime, Math.round((t0 + Date.now()) / 2));
+        }
+        if (data?.storage) {
           setStorage(data.storage as StorageStatus);
         }
       })

@@ -29,14 +29,72 @@ export async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> 
 }
 
 /**
+ * Client-side clock skew offset relative to the server (`serverTime - clientTime`).
+ * Lets browsers with wrong local clocks generate valid PoW/VDF timestamps.
+ */
+let serverClockOffsetMs = 0;
+let clockSynced = false;
+let lastSyncClientMs = 0;
+let pendingSync: Promise<void> | null = null;
+const CLOCK_SYNC_MAX_AGE_MS = 60_000;
+
+export function setServerClockOffset(
+  serverTimeMs: number,
+  clientTimeMs = Date.now()
+): void {
+  if (!Number.isFinite(serverTimeMs) || !Number.isFinite(clientTimeMs)) {
+    return;
+  }
+  serverClockOffsetMs = Math.trunc(serverTimeMs - clientTimeMs);
+  clockSynced = true;
+  lastSyncClientMs = Date.now();
+}
+
+export function getSyncedNow(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+export async function syncServerClock(force = false): Promise<void> {
+  if (typeof window === "undefined") return;
+  const stale = Date.now() - lastSyncClientMs > CLOCK_SYNC_MAX_AGE_MS;
+  if (clockSynced && !force && !stale) return;
+  if (pendingSync) {
+    await pendingSync;
+    return;
+  }
+
+  pendingSync = (async () => {
+    try {
+      const t0 = Date.now();
+      const res = await fetch("/api/health", { cache: "no-store" });
+      const t1 = Date.now();
+      if (!res.ok) return;
+      const data = (await res.json()) as { serverTime?: unknown };
+      if (typeof data?.serverTime === "number") {
+        setServerClockOffset(data.serverTime, Math.round((t0 + t1) / 2));
+      }
+    } catch {
+      // Fall back to local Date.now() if offline or transient error
+    } finally {
+      pendingSync = null;
+    }
+  })();
+
+  await pendingSync;
+}
+
+/**
  * Solves a lightweight SHA-256 Proof-of-Work challenge for clip creation.
  */
 export async function solvePow(
   payloadHash: string,
   leadingZeros = CLIPBOARD_CONFIG.antiAbuse.powLeadingZeros
 ): Promise<{ nonce: string; timestamp: number; hash: string }> {
+  if (typeof window !== "undefined") {
+    await syncServerClock();
+  }
   const prefix = "0".repeat(Math.max(0, leadingZeros));
-  const timestamp = Date.now();
+  const timestamp = getSyncedNow();
   let counter = 0;
 
   while (true) {

@@ -7,6 +7,7 @@ export async function GET() {
   return NextResponse.json(
     {
       ok: true,
+      serverTime: Date.now(),
       storage: getStorageStatus(),
       config: {
         appName: CLIPBOARD_CONFIG.appName,

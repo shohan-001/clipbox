@@ -21,7 +21,9 @@ import {
 import {
   computeBytesSha256Hex,
   computeSha256Hex,
+  getSyncedNow,
   solvePow,
+  syncServerClock,
 } from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
 import { createBlobUploadPath, inferMimeType } from "@/lib/mime";
@@ -117,7 +119,10 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
   useEffect(() => {
     if (!created) return;
     const update = () => {
-      const rem = Math.max(0, Math.ceil((created.expiresAt - Date.now()) / 1000));
+      const rem = Math.max(
+        0,
+        Math.ceil((created.expiresAt - getSyncedNow()) / 1000)
+      );
       setRemainingSeconds(rem);
     };
     update();
@@ -191,26 +196,43 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
     setSubmitting(true);
     setError(null);
     try {
-      const pow = CLIPBOARD_CONFIG.antiAbuse.enablePow
-        ? await solvePow(await computeSha256Hex(contentToSend))
-        : undefined;
+      const contentHash = CLIPBOARD_CONFIG.antiAbuse.enablePow
+        ? await computeSha256Hex(contentToSend)
+        : "";
+      let data: CreateClipResponse | null = null;
 
-      const res = await fetch("/api/clips", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind: "text",
-          text: contentToSend,
-          ttlSeconds,
-          burnAfterRead,
-          pow,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to send text.");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const pow = CLIPBOARD_CONFIG.antiAbuse.enablePow
+          ? await solvePow(contentHash)
+          : undefined;
+
+        const res = await fetch("/api/clips", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: "text",
+            text: contentToSend,
+            ttlSeconds,
+            burnAfterRead,
+            pow,
+          }),
+        });
+        const body = await res.json();
+        if (res.ok) {
+          data = body as CreateClipResponse;
+          break;
+        }
+        if (res.status === 403 && attempt === 0) {
+          await syncServerClock(true);
+          continue;
+        }
+        throw new Error(body.error || "Failed to send text.");
       }
-      setCreated(data as CreateClipResponse);
+
+      if (!data) {
+        throw new Error("Failed to send text.");
+      }
+      setCreated(data);
       setText("");
       onSuccessCode?.(data.code);
     } catch (err) {
@@ -357,28 +379,45 @@ export function SendPanel({ storage, onSuccessCode }: SendPanelProps) {
       }
 
       const buffer = new Uint8Array(await fileToSend.arrayBuffer());
-      const pow = CLIPBOARD_CONFIG.antiAbuse.enablePow
-        ? await solvePow(await computeBytesSha256Hex(buffer))
-        : undefined;
+      const bytesHash = CLIPBOARD_CONFIG.antiAbuse.enablePow
+        ? await computeBytesSha256Hex(buffer)
+        : "";
+      let data: CreateClipResponse | null = null;
 
-      const formData = new FormData();
-      formData.append("kind", kind);
-      formData.append("ttlSeconds", String(ttlSeconds));
-      formData.append("burnAfterRead", String(burnAfterRead));
-      if (pow) {
-        formData.append("pow", JSON.stringify(pow));
-      }
-      formData.append("file", fileToSend);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const pow = CLIPBOARD_CONFIG.antiAbuse.enablePow
+          ? await solvePow(bytesHash)
+          : undefined;
 
-      const res = await fetch("/api/clips", {
-        method: "POST",
-        body: formData,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to upload.");
+        const formData = new FormData();
+        formData.append("kind", kind);
+        formData.append("ttlSeconds", String(ttlSeconds));
+        formData.append("burnAfterRead", String(burnAfterRead));
+        if (pow) {
+          formData.append("pow", JSON.stringify(pow));
+        }
+        formData.append("file", fileToSend);
+
+        const res = await fetch("/api/clips", {
+          method: "POST",
+          body: formData,
+        });
+        const body = await res.json();
+        if (res.ok) {
+          data = body as CreateClipResponse;
+          break;
+        }
+        if (res.status === 403 && attempt === 0) {
+          await syncServerClock(true);
+          continue;
+        }
+        throw new Error(body.error || "Failed to upload.");
       }
-      setCreated(data as CreateClipResponse);
+
+      if (!data) {
+        throw new Error("Failed to upload.");
+      }
+      setCreated(data);
       setSelectedFile(null);
       onSuccessCode?.(data.code);
     } catch (err) {

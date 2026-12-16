@@ -12,7 +12,12 @@ import {
   Loader2,
   Search,
 } from "lucide-react";
-import { buildVdfSeed, computeSlothVdf } from "@/lib/anti-abuse";
+import {
+  buildVdfSeed,
+  computeSlothVdf,
+  getSyncedNow,
+  syncServerClock,
+} from "@/lib/anti-abuse";
 import { CLIPBOARD_CONFIG } from "@/lib/config";
 import type { RetrieveClipResponse } from "@/lib/types";
 
@@ -66,25 +71,44 @@ export function RetrievePanel({
       setAutoCopied(false);
 
       try {
-        const params = new URLSearchParams();
         if (CLIPBOARD_CONFIG.antiAbuse.enableVdf) {
-          const ts = Date.now();
-          const seed = buildVdfSeed(cleaned, ts);
-          const proof = computeSlothVdf(seed);
-          params.set("ts", String(ts));
-          params.set("proof", proof.toString());
+          await syncServerClock();
         }
 
-        const qs = params.toString();
-        const res = await fetch(`/api/clips/${cleaned}${qs ? `?${qs}` : ""}`, {
-          cache: "no-store",
-        });
-        const data = await res.json();
-        if (!res.ok) {
+        let clip: RetrieveClipResponse | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const params = new URLSearchParams();
+          if (CLIPBOARD_CONFIG.antiAbuse.enableVdf) {
+            const ts = getSyncedNow();
+            const seed = buildVdfSeed(cleaned, ts);
+            const proof = computeSlothVdf(seed);
+            params.set("ts", String(ts));
+            params.set("proof", proof.toString());
+          }
+
+          const qs = params.toString();
+          const res = await fetch(`/api/clips/${cleaned}${qs ? `?${qs}` : ""}`, {
+            cache: "no-store",
+          });
+          const data = await res.json();
+          if (res.ok) {
+            clip = data as RetrieveClipResponse;
+            break;
+          }
+          if (
+            res.status === 403 &&
+            attempt === 0 &&
+            CLIPBOARD_CONFIG.antiAbuse.enableVdf
+          ) {
+            await syncServerClock(true);
+            continue;
+          }
           throw new Error(data.error || "No data found for that code.");
         }
 
-        const clip = data as RetrieveClipResponse;
+        if (!clip) {
+          throw new Error("No data found for that code.");
+        }
         setResult(clip);
 
         // Best-effort clipboard copy on text retrieve (matches online-clipboard.online UX)
